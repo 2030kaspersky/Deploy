@@ -1,1 +1,1 @@
-/// <reference types="vite/client" />
+Read src/vite-env.d.ts.
