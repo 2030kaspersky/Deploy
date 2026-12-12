@@ -1,39 +1,5434 @@
 HADHAM | حذام
 V17 — SIX CORE FILES, FULL SOURCE
+Source snapshot: 1794337150699
 
 
 
 ================================================================================================
 FILE: backend/index.ts
 ================================================================================================
-Read backend/index.ts.
+import { PDFDocument, degrees } from 'pdf-lib';
+import { createHash, randomBytes, randomInt, randomUUID } from 'node:crypto';
+
+type Profile = {
+  userId: string;
+  email: string;
+  name: string;
+  orgId: string;
+  role: 'owner' | 'member' | 'platform_admin';
+  accountType: 'school' | 'individual' | 'platform';
+};
+
+type PortalKind = 'platform' | 'school' | 'individual';
+
+type Organization = {
+  orgId: string;
+  type: 'school' | 'individual';
+  name: string;
+  ownerUserId: string;
+  ownerEmail: string;
+  createdAt: string;
+  storageProvider: 'onedrive';
+  storageState: 'not_connected';
+};
+
+type PlatformOrganization = {
+  orgId: string;
+  type: 'school' | 'individual';
+  name: string;
+  ownerEmail: string;
+  createdAt: string;
+  lastSeenAt: string;
+};
+
+type Membership = {
+  orgId: string;
+  email: string;
+  name: string;
+  role: 'member';
+  status: 'invited' | 'active' | 'disabled';
+  invitedBy: string;
+  invitedAt: string;
+  userId?: string;
+  memberRecordId?: string;
+};
+
+type Signer = {
+  email: string;
+  name: string;
+  action: 'sign' | 'approve' | 'acknowledge';
+  order: number;
+  status: 'pending' | 'completed';
+  actedAt?: string;
+  userId?: string;
+};
+
+type DocumentRecord = {
+  docId: string;
+  orgId: string;
+  code: string;
+  title: string;
+  category: string;
+  description: string;
+  dueDate: string;
+  fileName: string;
+  createdAt: string;
+  createdBy: string;
+  status: 'awaiting_signatures' | 'completed' | 'archived';
+  signers: Signer[];
+  originalPath: string;
+  workingPath: string;
+  finalPath: string;
+  originalHash: string;
+  workingHash: string;
+  finalHash?: string;
+  completedAt?: string;
+  verificationToken: string;
+  verificationTokenHash: string;
+  summaryRecordId: string;
+  storageState: 'platform_temporary' | 'awaiting_subscriber_storage';
+};
+
+type DocumentSummary = {
+  docId: string;
+  code: string;
+  title: string;
+  category: string;
+  dueDate: string;
+  createdAt: string;
+  status: DocumentRecord['status'];
+  signerEmails: string[];
+  signersTotal: number;
+  signersCompleted: number;
+};
+
+const iso = () => new Date().toISOString();
+const norm = (value: string) => value.trim().toLowerCase();
+const hash = (value: string | Buffer) =>
+  createHash('sha256').update(value).digest('hex');
+const emailTable = (email: string) => `membership-email:${hash(norm(email))}`;
+
+async function singleton<T>(
+  table: string
+): Promise<(T & { id: string }) | null> {
+  const { items } = await db.list<T>(table, { limit: 1 });
+  return items[0] ?? null;
+}
+
+async function saveSingleton(table: string, record: Record<string, unknown>) {
+  const current = await singleton<Record<string, unknown>>(table);
+  if (current) {
+    const { id } = current;
+    const [ok] = await db.update(table, [{ id, record }]);
+    if (!ok) throw new Error('تعذر تحديث البيانات');
+    return id;
+  }
+  const [id] = await db.add(table, [record]);
+  if (!id) throw new Error('تعذر حفظ البيانات');
+  return id;
+}
+
+async function getOrg(orgId: string) {
+  return singleton<Organization>(`org:${orgId}`);
+}
+
+async function getConfiguredPlatformAdminEmail() {
+  const names = await secrets.listSecretNames();
+  if (!names.includes('HADHAM_PLATFORM_ADMIN_EMAIL')) return null;
+  try {
+    return norm(await secrets.readSecret('HADHAM_PLATFORM_ADMIN_EMAIL'));
+  } catch {
+    return null;
+  }
+}
+
+async function syncPlatformOrganization(org: Organization) {
+  const { items } = await db.list<PlatformOrganization>(
+    'platform-organizations',
+    { limit: 200 }
+  );
+  const current = items.find(item => item.orgId === org.orgId);
+  const record: PlatformOrganization = {
+    orgId: org.orgId,
+    type: org.type,
+    name: org.name,
+    ownerEmail: norm(org.ownerEmail),
+    createdAt: org.createdAt,
+    lastSeenAt: iso(),
+  };
+
+  if (current) {
+    await db.update('platform-organizations', [
+      {
+        id: current.id,
+        record: record as unknown as Record<string, unknown>,
+      },
+    ]);
+    return;
+  }
+
+  await db.add('platform-organizations', [
+    record as unknown as Record<string, unknown>,
+  ]);
+}
+
+async function activateInvitation(
+  userId: string,
+  email: string,
+  displayName: string
+) {
+  const invite = await singleton<Membership>(emailTable(email));
+  if (!invite || invite.status === 'disabled') return null;
+  const activated: Membership = {
+    ...invite,
+    userId,
+    status: 'active',
+  };
+  const indexId = invite.id;
+  const { id: _removed, ...indexRecord } = activated as Membership & {
+    id?: string;
+  };
+  await db.update(emailTable(email), [
+    { id: indexId, record: indexRecord as unknown as Record<string, unknown> },
+  ]);
+
+  if (invite.memberRecordId) {
+    const [member] = await db.get<Membership>(`members:${invite.orgId}`, [
+      invite.memberRecordId,
+    ]);
+    if (member) {
+      await db.update(`members:${invite.orgId}`, [
+        {
+          id: invite.memberRecordId,
+          record: { ...member, status: 'active', userId } as unknown as Record<
+            string,
+            unknown
+          >,
+        },
+      ]);
+    }
+  }
+
+  const profile: Profile = {
+    userId,
+    email: norm(email),
+    name: displayName || invite.name,
+    orgId: invite.orgId,
+    role: 'member',
+    accountType: 'school',
+  };
+  await saveSingleton(
+    `profile:${userId}`,
+    profile as unknown as Record<string, unknown>
+  );
+  return profile;
+}
+
+async function resolveProfile(userId: string, email?: string, name?: string) {
+  let profile = await singleton<Profile>(`profile:${userId}`);
+  if (!profile && email) {
+    const activated = await activateInvitation(userId, email, name || '');
+    if (activated) profile = { ...activated, id: 'virtual' };
+  }
+  return profile;
+}
+
+async function audit(
+  docId: string,
+  orgId: string,
+  actorEmail: string,
+  event: string,
+  detail: string
+) {
+  await db.add(`audit:${docId}`, [
+    {
+      docId,
+      orgId,
+      actorEmail,
+      event,
+      detail,
+      at: iso(),
+    },
+  ]);
+}
+
+async function newCode() {
+  for (let i = 0; i < 8; i += 1) {
+    const code = `HDM-${new Date().getFullYear()}-${randomInt(100000, 1000000)}`;
+    const existing = await singleton<Record<string, unknown>>(
+      `verify-code:${hash(code)}`
+    );
+    if (!existing) return code;
+  }
+  return `HDM-${new Date().getFullYear()}-${randomBytes(4).toString('hex').toUpperCase()}`;
+}
+
+function summarize(doc: DocumentRecord): DocumentSummary {
+  return {
+    docId: doc.docId,
+    code: doc.code,
+    title: doc.title,
+    category: doc.category,
+    dueDate: doc.dueDate,
+    createdAt: doc.createdAt,
+    status: doc.status,
+    signerEmails: doc.signers.map(s => norm(s.email)),
+    signersTotal: doc.signers.length,
+    signersCompleted: doc.signers.filter(s => s.status === 'completed').length,
+  };
+}
+
+async function updateSummary(doc: DocumentRecord) {
+  const [current] = await db.get<DocumentSummary>(`docs:${doc.orgId}`, [
+    doc.summaryRecordId,
+  ]);
+  if (!current) return;
+  await db.update(`docs:${doc.orgId}`, [
+    {
+      id: doc.summaryRecordId,
+      record: summarize(doc) as unknown as Record<string, unknown>,
+    },
+  ]);
+}
+
+async function canAccess(profile: Profile, doc: DocumentRecord) {
+  if (profile.orgId !== doc.orgId) return false;
+  if (profile.role === 'owner') return true;
+  return doc.signers.some(s => norm(s.email) === norm(profile.email));
+}
+
+type SignatureRequest = {
+  signatureDataUrl?: string;
+  pageNumber?: number;
+  width?: number;
+  color?: string;
+  source?: 'draw' | 'image';
+  xRatio?: number;
+  yRatio?: number;
+  viewportWidth?: number;
+  viewportHeight?: number;
+  visualLeftRatio?: number;
+  visualTopRatio?: number;
+  visualWidthRatio?: number;
+  visualHeightRatio?: number;
+  pdfX?: number;
+  pdfY?: number;
+  pdfWidth?: number;
+  pdfHeight?: number;
+  pdfRotation?: number;
+};
+
+async function stampSignature(
+  pdfBase64: string,
+  body: SignatureRequest
+): Promise<{ pdfBase64: string; auditDetail: string }> {
+  const dataUrl = body.signatureDataUrl || '';
+  const marker = 'data:image/png;base64,';
+  if (!dataUrl.startsWith(marker))
+    throw new Error('SIGNATURE_MISSING');
+
+  const signatureBase64 = dataUrl.slice(marker.length);
+  if (signatureBase64.length > 2_500_000)
+    throw new Error('SIGNATURE_TOO_LARGE');
+
+  const pdf = await PDFDocument.load(Buffer.from(pdfBase64, 'base64'));
+  const png = await pdf.embedPng(
+    Buffer.from(signatureBase64, 'base64')
+  );
+  const pages = pdf.getPages();
+  const requestedPage = Number(body.pageNumber ?? pages.length);
+  if (
+    !Number.isInteger(requestedPage) ||
+    requestedPage < 1 ||
+    requestedPage > pages.length
+  ) {
+    throw new Error('INVALID_PAGE');
+  }
+
+  const page = pages[requestedPage - 1];
+  const cropBox = page.getCropBox();
+  const rotationValue = ((page.getRotation().angle % 360) + 360) % 360;
+  const rotation = rotationValue === 90 || rotationValue === 180 || rotationValue === 270 ? rotationValue : 0;
+  const displayWidth = rotation === 90 || rotation === 270 ? cropBox.height : cropBox.width;
+  const displayHeight = rotation === 90 || rotation === 270 ? cropBox.width : cropBox.height;
+  const margin = 16;
+  const maxWidth = Math.min(260, Math.max(70, displayWidth - margin * 2));
+  const requestedWidth = Number(body.width ?? 140);
+  if (!Number.isFinite(requestedWidth)) throw new Error('INVALID_SIZE');
+  const width = Math.max(70, Math.min(maxWidth, requestedWidth));
+  let scaled = png.scale(width / png.width);
+  if (scaled.height > displayHeight - margin * 2) scaled = png.scale((displayHeight - margin * 2) / png.height);
+  const xRatio = Math.max(0, Math.min(1, Number(body.xRatio ?? 0.72)));
+  const yRatio = Math.max(0, Math.min(1, Number(body.yRatio ?? 0.82)));
+  const directLeft = Number(body.visualLeftRatio);
+  const directTop = Number(body.visualTopRatio);
+  const directWidth = Number(body.visualWidthRatio);
+  const directHeight = Number(body.visualHeightRatio);
+  const hasDirectGeometry = [directLeft, directTop, directWidth, directHeight].every(Number.isFinite) && directWidth > 0 && directHeight > 0;
+  const pdfX = Number(body.pdfX);
+  const pdfY = Number(body.pdfY);
+  const pdfWidth = Number(body.pdfWidth);
+  const pdfHeight = Number(body.pdfHeight);
+  const pdfRotationRaw = Number(body.pdfRotation);
+  const maxPdfExtent = Math.max(cropBox.width, cropBox.height) * 1.5;
+  const hasPdfGeometry = [pdfX, pdfY, pdfWidth, pdfHeight, pdfRotationRaw].every(Number.isFinite) && pdfWidth > 0 && pdfHeight > 0 && pdfWidth <= maxPdfExtent && pdfHeight <= maxPdfExtent;
+  const pdfRotation = ((Math.round(pdfRotationRaw / 90) * 90) % 360 + 360) % 360;
+  const viewportWidth = Number(body.viewportWidth ?? displayWidth);
+  const viewportHeight = Number(body.viewportHeight ?? displayHeight);
+  const viewportScaleX = displayWidth / Math.max(1, viewportWidth);
+  const viewportScaleY = displayHeight / Math.max(1, viewportHeight);
+  const visualWidth = scaled.width;
+  const visualHeight = scaled.height;
+  const availableX = Math.max(0, displayWidth - visualWidth);
+  const availableY = Math.max(0, displayHeight - visualHeight);
+  const visualLeft = xRatio * availableX;
+  const visualTop = yRatio * availableY;
+  const vx = visualLeft / Math.max(1, viewportScaleX);
+  const vy = visualTop / Math.max(1, viewportScaleY);
+  const vw = visualWidth / Math.max(1, viewportScaleX);
+  const vh = visualHeight / Math.max(1, viewportScaleY);
+  const sx = hasDirectGeometry ? Math.max(0, Math.min(1, directLeft)) * displayWidth : vx * viewportScaleX;
+  const sy = hasDirectGeometry ? Math.max(0, Math.min(1, directTop)) * displayHeight : vy * viewportScaleY;
+  const sw = hasDirectGeometry ? Math.max(0.001, Math.min(1, directWidth)) * displayWidth : vw * viewportScaleX;
+  const sh = hasDirectGeometry ? Math.max(0.001, Math.min(1, directHeight)) * displayHeight : vh * viewportScaleY;
+  let x = cropBox.x + sx;
+  let y = cropBox.y + cropBox.height - sy - sh;
+  let drawWidth = sw;
+  let drawHeight = sh;
+  let imageRotation = degrees(0);
+
+  if (hasPdfGeometry) {
+    x = pdfX;
+    y = pdfY;
+    drawWidth = pdfWidth;
+    drawHeight = pdfHeight;
+    imageRotation = degrees(pdfRotation);
+  } else if (rotation === 90) {
+    x = cropBox.x + sy + sh;
+    y = cropBox.y + sx;
+    drawWidth = sh;
+    drawHeight = sw;
+    imageRotation = degrees(90);
+  } else if (rotation === 180) {
+    x = cropBox.x + cropBox.width - sx;
+    y = cropBox.y + sy + sh;
+    imageRotation = degrees(180);
+  } else if (rotation === 270) {
+    x = cropBox.x + cropBox.width - sy - sh;
+    y = cropBox.y + cropBox.height - sx;
+    drawWidth = sh;
+    drawHeight = sw;
+    imageRotation = degrees(270);
+  }
+  page.drawImage(png, { x, y, width: drawWidth, height: drawHeight, rotate: imageRotation });
+
+  const output = await pdf.saveAsBase64({ dataUri: false });
+  const horizontalPercent = Math.round(xRatio * 100);
+  const verticalPercent = Math.round(yRatio * 100);
+  const auditDetail =
+    ` — الصفحة ${requestedPage}، الموضع الحر (${horizontalPercent}% أفقي، ${verticalPercent}% رأسي)، الحجم ${Math.round(width)}، المصدر ${body.source === 'image' ? 'صورة مرفوعة' : 'رسم مباشر'}، اللون ${body.color || '#111827'}`;
+
+  return { pdfBase64: output, auditDetail };
+}
+
+function signatureErrorResponse(message: string) {
+  if (message === 'SIGNATURE_MISSING')
+    return error('ارسم توقيعك أو ارفع صورة التوقيع أولًا', 400);
+  if (message === 'SIGNATURE_TOO_LARGE')
+    return error('صورة التوقيع أكبر من الحد المسموح', 413);
+  if (message === 'INVALID_PAGE')
+    return error('رقم صفحة التوقيع غير صحيح', 400);
+  if (message === 'INVALID_SIZE')
+    return error('حجم التوقيع غير صحيح', 400);
+  return error('تعذر تجهيز التوقيع', 400);
+}
+
+export const handler = router({
+  'GET /api/_healthcheck': [async () => json({ ok: true, service: 'hadham' })],
+
+  'POST /api/portal-session': [
+    requireAuth(),
+    async ctx => {
+      const body = ctx.body as { portal?: PortalKind };
+      const portal = body.portal;
+      if (
+        portal !== 'platform' &&
+        portal !== 'school' &&
+        portal !== 'individual'
+      ) {
+        return error('بوابة الدخول غير صحيحة', 400);
+      }
+
+      const userId = ctx.user!.userId;
+      const email = norm(ctx.user?.email || '');
+      if (!email) return error('البريد الإلكتروني مطلوب للدخول', 400);
+
+      if (portal === 'platform') {
+        const configuredEmail = await getConfiguredPlatformAdminEmail();
+        if (!configuredEmail) {
+          return error(
+            'حساب مدير المنصة لم يتم تهيئته بعد. يلزم تحديد البريد الإداري من إعدادات حذام.',
+            503
+          );
+        }
+        if (email !== configuredEmail) {
+          return error('هذا الحساب غير مخول للدخول إلى إدارة المنصة', 403);
+        }
+
+        const existing = await singleton<Profile>(`profile:${userId}`);
+        if (existing && existing.role !== 'platform_admin') {
+          return error(
+            'البريد الإداري مستخدم كحساب مشترك. استخدم بريدًا مستقلاً لمدير المنصة لمنع تداخل الأدوار.',
+            409
+          );
+        }
+
+        const profile: Profile =
+          existing && existing.role === 'platform_admin'
+            ? existing
+            : {
+                userId,
+                email,
+                name: ctx.user?.name || 'مدير المنصة',
+                orgId: 'platform',
+                role: 'platform_admin',
+                accountType: 'platform',
+              };
+
+        if (!existing) {
+          await saveSingleton(
+            `profile:${userId}`,
+            profile as unknown as Record<string, unknown>
+          );
+        }
+
+        return json({
+          onboarded: true,
+          portal: 'platform',
+          profile,
+          org: null,
+        });
+      }
+
+      const profile =
+        portal === 'school'
+          ? await resolveProfile(userId, email, ctx.user?.name)
+          : await singleton<Profile>(`profile:${userId}`);
+
+      if (!profile) {
+        return json({
+          onboarded: false,
+          portal,
+          email,
+          name: ctx.user?.name || '',
+          requiredAccountType: portal,
+        });
+      }
+
+      const validSchool =
+        portal === 'school' &&
+        profile.accountType === 'school' &&
+        (profile.role === 'owner' || profile.role === 'member');
+      const validIndividual =
+        portal === 'individual' &&
+        profile.accountType === 'individual' &&
+        profile.role === 'owner';
+
+      if (!validSchool && !validIndividual) {
+        return error(
+          portal === 'school'
+            ? 'هذا الحساب ليس حساب مدرسة. ادخل من البوابة المسجلة لحسابك.'
+            : 'هذا الحساب ليس حسابًا فرديًا. ادخل من البوابة المسجلة لحسابك.',
+          403
+        );
+      }
+
+      const org = await getOrg(profile.orgId);
+      if (!org) return error('تعذر العثور على بيانات الاشتراك', 404);
+      await syncPlatformOrganization(org);
+
+      return json({
+        onboarded: true,
+        portal,
+        profile: {
+          userId: profile.userId,
+          email: profile.email,
+          name: profile.name,
+          orgId: profile.orgId,
+          role: profile.role,
+          accountType: profile.accountType,
+        },
+        org,
+      });
+    },
+  ],
+
+  'GET /api/platform/summary': [
+    requireAuth(),
+    async ctx => {
+      const profile = await singleton<Profile>(
+        `profile:${ctx.user!.userId}`
+      );
+      const configuredEmail = await getConfiguredPlatformAdminEmail();
+      if (
+        !profile ||
+        profile.role !== 'platform_admin' ||
+        profile.accountType !== 'platform' ||
+        !configuredEmail ||
+        norm(profile.email) !== configuredEmail ||
+        norm(ctx.user?.email || '') !== configuredEmail
+      ) {
+        return error('غير مصرح بالدخول إلى إدارة المنصة', 403);
+      }
+
+      const { items } = await db.list<PlatformOrganization>(
+        'platform-organizations',
+        { limit: 200 }
+      );
+      const organizations = [...items].sort((a, b) =>
+        b.lastSeenAt.localeCompare(a.lastSeenAt)
+      );
+
+      return json({
+        organizations,
+        counts: {
+          total: organizations.length,
+          schools: organizations.filter(item => item.type === 'school').length,
+          individuals: organizations.filter(
+            item => item.type === 'individual'
+          ).length,
+        },
+      });
+    },
+  ],
+
+  'GET /api/me': [
+    requireAuth(),
+    async ctx => {
+      const email = norm(ctx.user?.email || '');
+      const profile = await resolveProfile(
+        ctx.user!.userId,
+        email,
+        ctx.user?.name
+      );
+      if (!profile)
+        return json({ onboarded: false, email, name: ctx.user?.name || '' });
+      const org = await getOrg(profile.orgId);
+      return json({
+        onboarded: true,
+        profile: {
+          userId: profile.userId,
+          email: profile.email,
+          name: profile.name,
+          orgId: profile.orgId,
+          role: profile.role,
+          accountType: profile.accountType,
+        },
+        org,
+      });
+    },
+  ],
+
+  'POST /api/onboarding': [
+    requireAuth(),
+    async ctx => {
+      const body = ctx.body as {
+        accountType?: string;
+        organizationName?: string;
+        fullName?: string;
+      };
+      const existing = await singleton<Profile>(`profile:${ctx.user!.userId}`);
+      if (existing) return error('الحساب مهيأ مسبقًا', 409);
+      if (body.accountType !== 'school' && body.accountType !== 'individual') {
+        return error('نوع الاشتراك غير صحيح', 400);
+      }
+      const email = norm(ctx.user!.email || '');
+      if (!email) return error('يجب منح صلاحية البريد الإلكتروني', 400);
+
+      const configuredAdminEmail = await getConfiguredPlatformAdminEmail();
+      if (configuredAdminEmail && email === configuredAdminEmail) {
+        return error(
+          'هذا البريد مخصص لحساب مدير المنصة ولا يمكن استخدامه كاشتراك مدرسة أو فرد.',
+          409
+        );
+      }
+
+      const invitation = await singleton<Membership>(emailTable(email));
+      if (
+        body.accountType === 'individual' &&
+        invitation &&
+        invitation.status !== 'disabled'
+      ) {
+        return error(
+          'هذا البريد مرتبط بدعوة مدرسة. ادخل من بوابة المدارس لإكمال الحساب.',
+          409
+        );
+      }
+
+      const fullName = (body.fullName || ctx.user!.name || email).trim();
+      const organizationName =
+        body.accountType === 'school'
+          ? (body.organizationName || '').trim()
+          : fullName;
+      if (!organizationName) return error('اسم المدرسة مطلوب', 400);
+
+      const orgId = randomUUID();
+      const org: Organization = {
+        orgId,
+        type: body.accountType,
+        name: organizationName,
+        ownerUserId: ctx.user!.userId,
+        ownerEmail: email,
+        createdAt: iso(),
+        storageProvider: 'onedrive',
+        storageState: 'not_connected',
+      };
+      const profile: Profile = {
+        userId: ctx.user!.userId,
+        email,
+        name: fullName,
+        orgId,
+        role: 'owner',
+        accountType: body.accountType,
+      };
+      await saveSingleton(
+        `org:${orgId}`,
+        org as unknown as Record<string, unknown>
+      );
+      await saveSingleton(
+        `profile:${profile.userId}`,
+        profile as unknown as Record<string, unknown>
+      );
+      await syncPlatformOrganization(org);
+      return json({ ok: true, profile, org }, 201);
+    },
+  ],
+
+  'GET /api/members': [
+    requireAuth(),
+    async ctx => {
+      const profile = await resolveProfile(
+        ctx.user!.userId,
+        ctx.user!.email,
+        ctx.user!.name
+      );
+      if (
+        !profile ||
+        profile.role !== 'owner' ||
+        profile.accountType !== 'school'
+      )
+        return error('غير مصرح', 403);
+      const { items } = await db.list<Membership>(`members:${profile.orgId}`, {
+        limit: 150,
+      });
+      return json({ members: items });
+    },
+  ],
+
+  'POST /api/members': [
+    requireAuth(),
+    async ctx => {
+      const profile = await resolveProfile(
+        ctx.user!.userId,
+        ctx.user!.email,
+        ctx.user!.name
+      );
+      if (
+        !profile ||
+        profile.role !== 'owner' ||
+        profile.accountType !== 'school'
+      )
+        return error('غير مصرح', 403);
+      const body = ctx.body as { email?: string; name?: string };
+      const email = norm(body.email || '');
+      const name = (body.name || '').trim();
+      if (!email.includes('@') || !name)
+        return error('الاسم والبريد مطلوبان', 400);
+      if (email === profile.email) return error('هذا بريد مالك الاشتراك', 400);
+      const exists = await singleton<Membership>(emailTable(email));
+      if (exists && exists.orgId !== profile.orgId)
+        return error('البريد مرتبط بجهة أخرى', 409);
+
+      if (exists && exists.orgId === profile.orgId) {
+        return json({ ok: true, member: exists, alreadyExists: true });
+      }
+
+      const member: Membership = {
+        orgId: profile.orgId,
+        email,
+        name,
+        role: 'member',
+        status: 'invited',
+        invitedBy: profile.userId,
+        invitedAt: iso(),
+      };
+      const [memberId] = await db.add(`members:${profile.orgId}`, [
+        member as unknown as Record<string, unknown>,
+      ]);
+      if (!memberId) return error('تعذر إضافة المعلم', 500);
+      member.memberRecordId = memberId;
+      await saveSingleton(
+        emailTable(email),
+        member as unknown as Record<string, unknown>
+      );
+      return json({ ok: true, member: { ...member, id: memberId } }, 201);
+    },
+  ],
+
+
+  'POST /api/members/import': [
+    requireAuth(),
+    async ctx => {
+      const profile = await resolveProfile(
+        ctx.user!.userId,
+        ctx.user!.email,
+        ctx.user!.name
+      );
+      if (
+        !profile ||
+        profile.role !== 'owner' ||
+        profile.accountType !== 'school'
+      ) {
+        return error('إدارة المعلمين متاحة لمدير المدرسة فقط', 403);
+      }
+
+      const body = ctx.body as {
+        members?: Array<{ name?: string; email?: string }>;
+      };
+      const input = body.members || [];
+      if (!input.length)
+        return error('لا توجد بيانات للاستيراد', 400);
+      if (input.length > 150)
+        return error('الحد الأقصى للاستيراد في العملية الواحدة 150 معلمًا', 400);
+
+      const existingList = (
+        await db.list<Membership>(`members:${profile.orgId}`, {
+          limit: 200,
+        })
+      ).items;
+      const existingByEmail = new Map(
+        existingList.map(member => [norm(member.email), member])
+      );
+      const seen = new Set<string>();
+      let added = 0;
+      let updated = 0;
+      let skipped = 0;
+      const errors: Array<{ email: string; message: string }> = [];
+
+      for (const item of input) {
+        const email = norm(item.email || '');
+        const name = (item.name || '').trim();
+
+        if (!name || !email.includes('@')) {
+          errors.push({
+            email,
+            message: 'الاسم أو البريد غير صحيح',
+          });
+          continue;
+        }
+        if (email === profile.email) {
+          errors.push({
+            email,
+            message: 'هذا بريد مدير المدرسة',
+          });
+          continue;
+        }
+        if (seen.has(email)) {
+          skipped += 1;
+          continue;
+        }
+        seen.add(email);
+
+        const current = existingByEmail.get(email);
+        if (current) {
+          if (current.name === name) {
+            skipped += 1;
+            continue;
+          }
+
+          const nextMember: Membership = {
+            ...current,
+            name,
+          };
+          const { id: _memberId, ...memberRecord } = nextMember as Membership & {
+            id?: string;
+          };
+          const [memberUpdated] = await db.update(
+            `members:${profile.orgId}`,
+            [
+              {
+                id: current.id,
+                record: memberRecord as unknown as Record<string, unknown>,
+              },
+            ]
+          );
+          if (!memberUpdated) {
+            errors.push({ email, message: 'تعذر تحديث المعلم' });
+            continue;
+          }
+
+          const emailIndex = await singleton<Membership>(emailTable(email));
+          if (emailIndex) {
+            const { id: _indexId, ...indexRecord } = nextMember as Membership & {
+              id?: string;
+            };
+            await db.update(emailTable(email), [
+              {
+                id: emailIndex.id,
+                record: indexRecord as unknown as Record<string, unknown>,
+              },
+            ]);
+          }
+
+          if (current.userId) {
+            const userProfile = await singleton<Profile>(
+              `profile:${current.userId}`
+            );
+            if (userProfile) {
+              const { id: _profileId, ...profileRecord } = userProfile as Profile & {
+                id?: string;
+              };
+              await db.update(`profile:${current.userId}`, [
+                {
+                  id: userProfile.id,
+                  record: {
+                    ...profileRecord,
+                    name,
+                  } as unknown as Record<string, unknown>,
+                },
+              ]);
+            }
+          }
+
+          updated += 1;
+          continue;
+        }
+
+        const conflict = await singleton<Membership>(emailTable(email));
+        if (conflict && conflict.orgId !== profile.orgId) {
+          errors.push({
+            email,
+            message: 'البريد مرتبط بمدرسة أخرى',
+          });
+          continue;
+        }
+
+        const member: Membership = {
+          orgId: profile.orgId,
+          email,
+          name,
+          role: 'member',
+          status: 'invited',
+          invitedBy: profile.userId,
+          invitedAt: iso(),
+        };
+        const [memberId] = await db.add(
+          `members:${profile.orgId}`,
+          [member as unknown as Record<string, unknown>]
+        );
+        if (!memberId) {
+          errors.push({ email, message: 'تعذر إضافة المعلم' });
+          continue;
+        }
+
+        member.memberRecordId = memberId;
+        await saveSingleton(
+          emailTable(email),
+          member as unknown as Record<string, unknown>
+        );
+        existingByEmail.set(email, { ...member, id: memberId });
+        added += 1;
+      }
+
+      return json({ ok: true, added, updated, skipped, errors });
+    },
+  ],
+
+  'PUT /api/members/:id': [
+    requireAuth(),
+    async ctx => {
+      const profile = await resolveProfile(
+        ctx.user!.userId,
+        ctx.user!.email,
+        ctx.user!.name
+      );
+      if (
+        !profile ||
+        profile.role !== 'owner' ||
+        profile.accountType !== 'school'
+      ) {
+        return error('إدارة المعلمين متاحة لمدير المدرسة فقط', 403);
+      }
+
+      const [current] = await db.get<Membership>(
+        `members:${profile.orgId}`,
+        [ctx.params.id],
+        { consistent: true }
+      );
+      if (!current) return error('المعلم غير موجود', 404);
+
+      const body = ctx.body as { name?: string; email?: string };
+      const name = (body.name || '').trim();
+      const email = norm(body.email || '');
+      if (!name || !email.includes('@'))
+        return error('الاسم والبريد مطلوبان', 400);
+      if (email === profile.email)
+        return error('لا يمكن استخدام بريد مدير المدرسة', 400);
+
+      const oldEmail = norm(current.email);
+      const emailChanged = email !== oldEmail;
+
+      if (emailChanged && current.status === 'active') {
+        return error(
+          'لا يمكن تغيير بريد معلم نشط. احذف الحساب وأعد إضافته بالبريد الصحيح.',
+          409
+        );
+      }
+
+      if (emailChanged) {
+        const conflict = await singleton<Membership>(emailTable(email));
+        if (conflict && conflict.orgId !== profile.orgId) {
+          return error('البريد مرتبط بمدرسة أخرى', 409);
+        }
+        const sameSchool = (
+          await db.list<Membership>(`members:${profile.orgId}`, {
+            limit: 200,
+          })
+        ).items.find(
+          item =>
+            item.id !== ctx.params.id &&
+            norm(item.email) === email
+        );
+        if (sameSchool)
+          return error('البريد مستخدم لمعلم آخر في المدرسة', 409);
+      }
+
+      const next: Membership = {
+        ...current,
+        name,
+        email,
+        memberRecordId: ctx.params.id,
+      };
+      const [updatedOk] = await db.update(
+        `members:${profile.orgId}`,
+        [
+          {
+            id: ctx.params.id,
+            record: next as unknown as Record<string, unknown>,
+          },
+        ]
+      );
+      if (!updatedOk) return error('تعذر تحديث المعلم', 500);
+
+      if (emailChanged) {
+        const oldIndex = await singleton<Membership>(emailTable(oldEmail));
+        if (oldIndex) {
+          await db.delete(emailTable(oldEmail), [oldIndex.id]);
+        }
+      }
+
+      const nextIndex = await singleton<Membership>(emailTable(email));
+      const { id: _removedId, ...indexRecord } = next as Membership & {
+        id?: string;
+      };
+      if (nextIndex) {
+        await db.update(emailTable(email), [
+          {
+            id: nextIndex.id,
+            record: indexRecord as unknown as Record<string, unknown>,
+          },
+        ]);
+      } else {
+        await saveSingleton(
+          emailTable(email),
+          indexRecord as unknown as Record<string, unknown>
+        );
+      }
+
+      if (current.userId) {
+        const userProfile = await singleton<Profile>(
+          `profile:${current.userId}`
+        );
+        if (userProfile) {
+          const { id: _profileId, ...profileRecord } = userProfile as Profile & {
+            id?: string;
+          };
+          await db.update(`profile:${current.userId}`, [
+            {
+              id: userProfile.id,
+              record: {
+                ...profileRecord,
+                name,
+              } as unknown as Record<string, unknown>,
+            },
+          ]);
+        }
+      }
+
+      return json({ ok: true, member: { ...next, id: ctx.params.id } });
+    },
+  ],
+
+  'DELETE /api/members/:id': [
+    requireAuth(),
+    async ctx => {
+      const profile = await resolveProfile(
+        ctx.user!.userId,
+        ctx.user!.email,
+        ctx.user!.name
+      );
+      if (
+        !profile ||
+        profile.role !== 'owner' ||
+        profile.accountType !== 'school'
+      ) {
+        return error('إدارة المعلمين متاحة لمدير المدرسة فقط', 403);
+      }
+
+      const [current] = await db.get<Membership>(
+        `members:${profile.orgId}`,
+        [ctx.params.id],
+        { consistent: true }
+      );
+      if (!current) return error('المعلم غير موجود', 404);
+
+      const email = norm(current.email);
+      const documents = (
+        await db.list<DocumentSummary>(`docs:${profile.orgId}`, {
+          limit: 200,
+        })
+      ).items;
+      const blocking = documents.find(
+        doc =>
+          doc.status === 'awaiting_signatures' &&
+          doc.signerEmails.includes(email)
+      );
+      if (blocking) {
+        return error(
+          `لا يمكن حذف المعلم لأنه مرتبط بمعاملة غير مكتملة (${blocking.code}). أكمل المعاملة أو عالج أطرافها أولًا.`,
+          409
+        );
+      }
+
+      const [deleted] = await db.delete(
+        `members:${profile.orgId}`,
+        [ctx.params.id]
+      );
+      if (!deleted) return error('تعذر حذف المعلم', 500);
+
+      const emailIndex = await singleton<Membership>(emailTable(email));
+      if (emailIndex) {
+        await db.delete(emailTable(email), [emailIndex.id]);
+      }
+
+      if (current.userId) {
+        const userProfile = await singleton<Profile>(
+          `profile:${current.userId}`
+        );
+        if (
+          userProfile &&
+          userProfile.orgId === profile.orgId &&
+          userProfile.role === 'member'
+        ) {
+          await db.delete(`profile:${current.userId}`, [
+            userProfile.id,
+          ]);
+        }
+      }
+
+      return json({ ok: true });
+    },
+  ],
+
+  'GET /api/documents': [
+    requireAuth(),
+    async ctx => {
+      const profile = await resolveProfile(
+        ctx.user!.userId,
+        ctx.user!.email,
+        ctx.user!.name
+      );
+      if (!profile) return error('أكمل إعداد الحساب', 403);
+      const { items } = await db.list<DocumentSummary>(
+        `docs:${profile.orgId}`,
+        { limit: 200 }
+      );
+      const visible =
+        profile.role === 'owner'
+          ? items
+          : items.filter(d => d.signerEmails.includes(norm(profile.email)));
+      visible.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      return json({ documents: visible });
+    },
+  ],
+
+  'POST /api/documents': [
+    requireAuth(),
+    async ctx => {
+      const profile = await resolveProfile(
+        ctx.user!.userId,
+        ctx.user!.email,
+        ctx.user!.name
+      );
+      if (!profile || profile.role !== 'owner')
+        return error('إنشاء المعاملات متاح لمالك الاشتراك', 403);
+      const body = ctx.body as {
+        title?: string;
+        category?: string;
+        description?: string;
+        dueDate?: string;
+        fileName?: string;
+        pdfBase64?: string;
+        signers?: Array<{
+          email: string;
+          name: string;
+          action: Signer['action'];
+        }>;
+      };
+      const title = (body.title || '').trim();
+      const pdfBase64 = body.pdfBase64 || '';
+      const signersInput = body.signers || [];
+      if (!title || !body.category || !body.fileName || !pdfBase64)
+        return error('بيانات المستند غير مكتملة', 400);
+      if (signersInput.length < 1)
+        return error('حدد طرفًا واحدًا على الأقل', 400);
+
+      const pdfBytes = Buffer.from(pdfBase64, 'base64');
+      if (pdfBytes.length > 3 * 1024 * 1024)
+        return error('الحد الحالي للملف 3 MB', 413);
+      if (pdfBytes.subarray(0, 4).toString() !== '%PDF')
+        return error('يجب رفع ملف PDF صحيح', 400);
+
+      const members =
+        profile.accountType === 'school'
+          ? (
+              await db.list<Membership>(`members:${profile.orgId}`, {
+                limit: 150,
+              })
+            ).items
+          : [];
+      const allowed = new Map<string, string>();
+      allowed.set(norm(profile.email), profile.name);
+      members.forEach(m => allowed.set(norm(m.email), m.name));
+
+      const signers: Signer[] = [];
+      for (let index = 0; index < signersInput.length; index += 1) {
+        const item = signersInput[index];
+        const email = norm(item.email);
+        if (!allowed.has(email))
+          return error(`الموقّع ${email} غير تابع للاشتراك`, 400);
+        if (!['sign', 'approve', 'acknowledge'].includes(item.action))
+          return error('نوع الإجراء غير صحيح', 400);
+        signers.push({
+          email,
+          name: item.name || allowed.get(email) || email,
+          action: item.action,
+          order: index + 1,
+          status: 'pending',
+        });
+      }
+
+      const docId = randomUUID();
+      const code = await newCode();
+      const verificationToken = randomBytes(18).toString('hex');
+      const basePath = `documents/${profile.orgId}/${docId}`;
+      const originalPath = `${basePath}/original.pdf`;
+      const workingPath = `${basePath}/working.pdf`;
+      const finalPath = `${basePath}/signed-final.pdf`;
+      const [originalOk, workingOk] = await storage.write([
+        {
+          path: originalPath,
+          content: pdfBase64,
+          contentType: 'application/pdf',
+        },
+        {
+          path: workingPath,
+          content: pdfBase64,
+          contentType: 'application/pdf',
+        },
+      ]);
+      if (!originalOk || !workingOk) return error('تعذر حفظ نسخة العمل', 500);
+
+      const draft: DocumentRecord = {
+        docId,
+        orgId: profile.orgId,
+        code,
+        title,
+        category: body.category,
+        description: (body.description || '').trim(),
+        dueDate: body.dueDate || '',
+        fileName: body.fileName,
+        createdAt: iso(),
+        createdBy: profile.userId,
+        status: 'awaiting_signatures',
+        signers,
+        originalPath,
+        workingPath,
+        finalPath,
+        originalHash: hash(pdfBytes),
+        workingHash: hash(pdfBytes),
+        verificationToken,
+        verificationTokenHash: hash(verificationToken),
+        summaryRecordId: '',
+        storageState: 'platform_temporary',
+      };
+
+      const [summaryRecordId] = await db.add(`docs:${profile.orgId}`, [
+        summarize(draft) as unknown as Record<string, unknown>,
+      ]);
+      if (!summaryRecordId) return error('تعذر إنشاء فهرس المستند', 500);
+      draft.summaryRecordId = summaryRecordId;
+      await saveSingleton(
+        `doc:${docId}`,
+        draft as unknown as Record<string, unknown>
+      );
+      await saveSingleton(`verify-code:${hash(code)}`, {
+        docId,
+        tokenHash: draft.verificationTokenHash,
+      });
+      await audit(
+        docId,
+        profile.orgId,
+        profile.email,
+        'created',
+        'تم إنشاء المعاملة وإرسالها لمسار التوقيع'
+      );
+      return json({ ok: true, document: draft }, 201);
+    },
+  ],
+
+  'GET /api/documents/:id': [
+    requireAuth(),
+    async ctx => {
+      const profile = await resolveProfile(
+        ctx.user!.userId,
+        ctx.user!.email,
+        ctx.user!.name
+      );
+      if (!profile) return error('غير مصرح', 403);
+      const doc = await singleton<DocumentRecord>(`doc:${ctx.params.id}`);
+      if (!doc || !(await canAccess(profile, doc)))
+        return error('المستند غير موجود', 404);
+      const path =
+        doc.status === 'completed' ? doc.finalPath : doc.workingPath;
+      const [signed] = await storage.url([path]);
+      let pageCount = 1;
+      let pageSizes: Array<{ width: number; height: number }> = [];
+      const [storedPdf] = await storage.read([path]);
+      if (storedPdf?.content) {
+        try {
+          const pdf = await PDFDocument.load(
+            Buffer.from(storedPdf.content, 'base64')
+          );
+          const pages = pdf.getPages();
+          pageCount = Math.max(1, pages.length);
+          pageSizes = pages.map(page => ({
+            width: page.getWidth(),
+            height: page.getHeight(),
+          }));
+        } catch {
+          pageCount = 1;
+          pageSizes = [{ width: 595, height: 842 }];
+        }
+      }
+      const nextSigner = doc.signers
+        .filter(s => s.status === 'pending')
+        .sort((a, b) => a.order - b.order)[0];
+      return json({
+        document: doc,
+        fileUrl: signed?.url || '',
+        nextSignerEmail: nextSigner?.email || null,
+        pageCount,
+        pageSizes,
+      });
+    },
+  ],
+
+  'GET /api/documents/:id/pdf-source': [
+    requireAuth(),
+    async ctx => {
+      const profile = await resolveProfile(
+        ctx.user!.userId,
+        ctx.user!.email,
+        ctx.user!.name
+      );
+      if (!profile) return error('غير مصرح', 403);
+      const doc = await singleton<DocumentRecord>(
+        `doc:${ctx.params.id}`
+      );
+      if (!doc || !(await canAccess(profile, doc)))
+        return error('المستند غير موجود', 404);
+
+      const pending = doc.signers
+        .filter(s => s.status === 'pending')
+        .sort((a, b) => a.order - b.order);
+      const next = pending[0];
+      if (
+        !next ||
+        next.action !== 'sign' ||
+        norm(next.email) !== norm(profile.email)
+      ) {
+        return error('عرض محرر التوقيع متاح للموقّع الحالي فقط', 403);
+      }
+
+      const [working] = await storage.read([doc.workingPath]);
+      if (!working?.content)
+        return error('تعذر قراءة نسخة العمل', 500);
+
+      return json({ pdfBase64: working.content });
+    },
+  ],
+
+  'GET /api/documents/:id/audit': [
+    requireAuth(),
+    async ctx => {
+      const profile = await resolveProfile(
+        ctx.user!.userId,
+        ctx.user!.email,
+        ctx.user!.name
+      );
+      if (!profile) return error('غير مصرح', 403);
+      const doc = await singleton<DocumentRecord>(`doc:${ctx.params.id}`);
+      if (!doc || !(await canAccess(profile, doc)))
+        return error('المستند غير موجود', 404);
+      const { items } = await db.list<Record<string, unknown>>(
+        `audit:${doc.docId}`,
+        { limit: 200 }
+      );
+      items.sort((a, b) => String(a.at).localeCompare(String(b.at)));
+      return json({ audit: items });
+    },
+  ],
+
+  'POST /api/documents/:id/preview-signature': [
+    requireAuth(),
+    async ctx => {
+      const profile = await resolveProfile(
+        ctx.user!.userId,
+        ctx.user!.email,
+        ctx.user!.name
+      );
+      if (!profile) return error('غير مصرح', 403);
+      const doc = await singleton<DocumentRecord>(
+        `doc:${ctx.params.id}`
+      );
+      if (!doc || !(await canAccess(profile, doc)))
+        return error('المستند غير موجود', 404);
+
+      const pending = doc.signers
+        .filter(s => s.status === 'pending')
+        .sort((a, b) => a.order - b.order);
+      const next = pending[0];
+      if (!next || norm(next.email) !== norm(profile.email))
+        return error('ليس دورك الحالي للتوقيع', 409);
+      if (next.action !== 'sign')
+        return error('المعاينة متاحة للتوقيع فقط', 400);
+
+      const [working] = await storage.read([doc.workingPath]);
+      if (!working?.content)
+        return error('تعذر قراءة نسخة العمل', 500);
+
+      try {
+        const stamped = await stampSignature(
+          working.content,
+          ctx.body as SignatureRequest
+        );
+        const previewPath =
+          `documents/${doc.orgId}/${doc.docId}/preview-${hash(profile.userId).slice(0, 12)}.pdf`;
+        const [ok] = await storage.write([
+          {
+            path: previewPath,
+            content: stamped.pdfBase64,
+            contentType: 'application/pdf',
+          },
+        ]);
+        if (!ok)
+          return error('تعذر إنشاء نسخة المعاينة', 500);
+        const [signed] = await storage.url([previewPath]);
+        return json({
+          ok: true,
+          previewUrl: signed?.url || '',
+        });
+      } catch (errValue) {
+        return signatureErrorResponse(
+          errValue instanceof Error
+            ? errValue.message
+            : 'UNKNOWN'
+        );
+      }
+    },
+  ],
+
+  'POST /api/documents/:id/act': [
+    requireAuth(),
+    async ctx => {
+      const profile = await resolveProfile(
+        ctx.user!.userId,
+        ctx.user!.email,
+        ctx.user!.name
+      );
+      if (!profile) return error('غير مصرح', 403);
+      const docRow = await singleton<DocumentRecord>(`doc:${ctx.params.id}`);
+      if (!docRow || !(await canAccess(profile, docRow)))
+        return error('المستند غير موجود', 404);
+      const doc: DocumentRecord = { ...docRow };
+      const pending = doc.signers
+        .filter(s => s.status === 'pending')
+        .sort((a, b) => a.order - b.order);
+      const next = pending[0];
+      if (!next) return error('المعاملة مكتملة بالفعل', 409);
+      if (norm(next.email) !== norm(profile.email))
+        return error('الدور الحالي لموقّع آخر', 409);
+
+      const body = ctx.body as SignatureRequest;
+      let nextPdf = '';
+      let signatureAudit = '';
+      const [working] = await storage.read([doc.workingPath]);
+      if (!working?.content)
+        return error('تعذر قراءة نسخة العمل', 500);
+      nextPdf = working.content;
+
+      if (next.action === 'sign') {
+        try {
+          const stamped = await stampSignature(
+            working.content,
+            body
+          );
+          nextPdf = stamped.pdfBase64;
+          signatureAudit = stamped.auditDetail;
+        } catch (errValue) {
+          return signatureErrorResponse(
+            errValue instanceof Error
+              ? errValue.message
+              : 'UNKNOWN'
+          );
+        }
+      }
+
+      doc.signers = doc.signers.map(s =>
+        norm(s.email) === norm(profile.email) && s.status === 'pending'
+          ? {
+              ...s,
+              status: 'completed',
+              actedAt: iso(),
+              userId: profile.userId,
+            }
+          : s
+      );
+      doc.workingHash = hash(Buffer.from(nextPdf, 'base64'));
+      const [workingOk] = await storage.write([
+        {
+          path: doc.workingPath,
+          content: nextPdf,
+          contentType: 'application/pdf',
+        },
+      ]);
+      if (!workingOk) return error('تعذر حفظ التوقيع', 500);
+
+      const completed = doc.signers.every(s => s.status === 'completed');
+      if (completed) {
+        const [finalOk] = await storage.write([
+          {
+            path: doc.finalPath,
+            content: nextPdf,
+            contentType: 'application/pdf',
+          },
+        ]);
+        if (!finalOk) return error('تعذر إنشاء النسخة النهائية', 500);
+        doc.status = 'completed';
+        doc.finalHash = doc.workingHash;
+        doc.completedAt = iso();
+        doc.storageState = 'awaiting_subscriber_storage';
+      }
+
+      const { id: dbId } = docRow;
+      const { id: _discard, ...record } = doc as DocumentRecord & {
+        id?: string;
+      };
+      await db.update(`doc:${doc.docId}`, [
+        { id: dbId, record: record as unknown as Record<string, unknown> },
+      ]);
+      await updateSummary(doc);
+      const event =
+        next.action === 'sign'
+          ? 'signed'
+          : next.action === 'approve'
+            ? 'approved'
+            : 'acknowledged';
+      await audit(
+        doc.docId,
+        doc.orgId,
+        profile.email,
+        event,
+        (completed
+          ? 'تم الإجراء واكتملت المعاملة'
+          : 'تم الإجراء وانتقلت المعاملة للطرف التالي') + signatureAudit
+      );
+      return json({ ok: true, completed, document: doc });
+    },
+  ],
+
+  'GET /api/verify': [
+    async ctx => {
+      const code = (ctx.query.code || '').trim().toUpperCase();
+      const token = (ctx.query.token || '').trim();
+      if (!code || !token) return error('أدخل رقم المستند ورمز التحقق', 400);
+      const index = await singleton<{ docId: string; tokenHash: string }>(
+        `verify-code:${hash(code)}`
+      );
+      if (!index || index.tokenHash !== hash(token))
+        return error('بيانات التحقق غير صحيحة', 404);
+      const doc = await singleton<DocumentRecord>(`doc:${index.docId}`);
+      if (!doc) return error('المستند غير موجود', 404);
+      return json({
+        verified: true,
+        document: {
+          code: doc.code,
+          title: doc.title,
+          category: doc.category,
+          status: doc.status,
+          createdAt: doc.createdAt,
+          completedAt: doc.completedAt || null,
+          originalHash: doc.originalHash,
+          finalHash: doc.finalHash || null,
+          signers: doc.signers.map(s => ({
+            name: s.name,
+            action: s.action,
+            order: s.order,
+            status: s.status,
+            actedAt: s.actedAt || null,
+          })),
+        },
+      });
+    },
+  ],
+
+  'GET /api/storage-connection': [
+    requireAuth(),
+    async ctx => {
+      const profile = await resolveProfile(
+        ctx.user!.userId,
+        ctx.user!.email,
+        ctx.user!.name
+      );
+      if (!profile) return error('غير مصرح', 403);
+      return json({
+        provider: 'onedrive',
+        state: 'requires_microsoft_app_registration',
+        targetPattern: 'حذام / السنة / نوع المستند / رقم المعاملة',
+        platformStorage: 'temporary_working_copy',
+        note: 'الأرشفة في OneDrive ستفعل بعد تسجيل تطبيق Microsoft Entra وربط Graph.',
+      });
+    },
+  ],
+});
 
 
 ================================================================================================
 FILE: src/App.tsx
 ================================================================================================
-Read src/App.tsx.
+import { api, auth } from '@appdeploy/client';
+import { SignatureEditor, type SignaturePlacementPayload } from './SignatureEditor';
+import { AcknowledgmentRoster } from './AcknowledgmentRoster';
+import { PlatformAdminDashboard } from './PlatformAdminDashboard';
+import { MemberManagement } from './MemberManagement';
+import {
+  Archive,
+  CheckCircle2,
+  Cloud,
+  FileCheck2,
+  FilePlus2,
+  Files,
+  Fingerprint,
+  LayoutDashboard,
+  LogIn,
+  LogOut,
+  PenLine,
+  ShieldCheck,
+  UserPlus,
+  Users,
+} from 'lucide-react';
+
+type PortalKind = 'platform' | 'school' | 'individual';
+
+type MeData = {
+  onboarded: boolean;
+  portal?: PortalKind;
+  requiredAccountType?: 'school' | 'individual';
+  email?: string;
+  name?: string;
+  profile?: {
+    userId: string;
+    email: string;
+    name: string;
+    orgId: string;
+    role: 'owner' | 'member' | 'platform_admin';
+    accountType: 'school' | 'individual' | 'platform';
+  };
+  org?: {
+    orgId: string;
+    type: 'school' | 'individual';
+    name: string;
+  };
+};
+
+type Member = {
+  id: string;
+  email: string;
+  name: string;
+  status: 'invited' | 'active' | 'disabled';
+};
+
+type DocSummary = {
+  docId: string;
+  code: string;
+  title: string;
+  category: string;
+  dueDate: string;
+  createdAt: string;
+  status: 'awaiting_signatures' | 'completed' | 'archived';
+  signerEmails: string[];
+  signersTotal: number;
+  signersCompleted: number;
+};
+
+type Signer = {
+  email: string;
+  name: string;
+  action: 'sign' | 'approve' | 'acknowledge';
+  order: number;
+  status: 'pending' | 'completed';
+  actedAt?: string;
+};
+
+type DocumentDetail = {
+  docId: string;
+  code: string;
+  title: string;
+  category: string;
+  description: string;
+  dueDate: string;
+  createdAt: string;
+  status: DocSummary['status'];
+  signers: Signer[];
+  originalHash: string;
+  finalHash?: string;
+  verificationToken: string;
+  storageState: string;
+};
+
+const statusLabel: Record<string, string> = {
+  awaiting_signatures: 'بانتظار التوقيع',
+  completed: 'مكتمل',
+  archived: 'مؤرشف',
+};
+
+const actionLabel: Record<string, string> = {
+  sign: 'توقيع',
+  approve: 'اعتماد',
+  acknowledge: 'إقرار بالاطلاع',
+};
+
+const formatDate = (value?: string) => {
+  if (!value) return '—';
+  return new Intl.DateTimeFormat('ar-SA', {
+    dateStyle: 'medium',
+    timeStyle: value.includes('T') ? 'short' : undefined,
+  }).format(new Date(value));
+};
+
+const readFileBase64 = (file: File) =>
+  new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(',')[1] || '');
+    reader.onerror = () => reject(new Error('تعذر قراءة الملف'));
+    reader.readAsDataURL(file);
+  });
+
+function Button(
+  props: React.ButtonHTMLAttributes<HTMLButtonElement> & {
+    tone?: 'primary' | 'ghost' | 'danger';
+  }
+) {
+  const { tone = 'primary', className = '', ...rest } = props;
+  return <button className={`btn btn-${tone} ${className}`} {...rest} />;
+}
+
+function Card({
+  children,
+  className = '',
+}: {
+  children: React.ReactNode;
+  className?: string;
+}) {
+  return <section className={`card ${className}`}>{children}</section>;
+}
+
+function App() {
+  const [user, setUser] =
+    useState<Awaited<ReturnType<typeof auth.getUser>>>(null);
+  const [me, setMe] = useState<MeData | null>(null);
+  const [portal, setPortal] = useState<PortalKind | null>(null);
+  const [busy, setBusy] = useState(true);
+  const [notice, setNotice] = useState('');
+  const [verifySeed, setVerifySeed] = useState({ code: '', token: '' });
+
+  const resolvePortal = async (target: PortalKind) => {
+    const res = await api.post('/api/portal-session', { portal: target });
+    setPortal(target);
+    setMe(res.data as MeData);
+    sessionStorage.setItem('hadham.portal', target);
+  };
+
+  useEffect(() => {
+    const start = async () => {
+      const hashValue = window.location.hash;
+      if (hashValue.startsWith('#verify?')) {
+        const params = new URLSearchParams(hashValue.slice('#verify?'.length));
+        setVerifySeed({
+          code: params.get('code') || '',
+          token: params.get('token') || '',
+        });
+      }
+
+      const current = await auth.getUser();
+      setUser(current);
+
+      if (current) {
+        const storedPortal = sessionStorage.getItem('hadham.portal');
+        if (
+          storedPortal === 'platform' ||
+          storedPortal === 'school' ||
+          storedPortal === 'individual'
+        ) {
+          try {
+            await resolvePortal(storedPortal);
+          } catch (err: unknown) {
+            await auth.signOut();
+            setUser(null);
+            setMe(null);
+            sessionStorage.removeItem('hadham.portal');
+            setNotice(
+              err instanceof Error
+                ? err.message
+                : 'اختر بوابة الدخول المناسبة لحسابك.'
+            );
+          }
+        } else {
+          await auth.signOut();
+          setUser(null);
+          setNotice('اختر بوابة الدخول المناسبة لحسابك.');
+        }
+      }
+
+      setBusy(false);
+    };
+
+    start().catch((err: unknown) => {
+      setNotice(err instanceof Error ? err.message : 'تعذر بدء التطبيق');
+      setBusy(false);
+    });
+  }, []);
+
+  const signIn = async (target: PortalKind) => {
+    try {
+      setBusy(true);
+      setNotice('');
+      sessionStorage.setItem('hadham.portal', target);
+      const result = await auth.signIn();
+      setUser(result.user);
+      await resolvePortal(target);
+    } catch (err: unknown) {
+      await auth.signOut().catch(() => undefined);
+      setUser(null);
+      setMe(null);
+      setPortal(null);
+      sessionStorage.removeItem('hadham.portal');
+      setNotice(
+        err instanceof Error
+          ? err.message
+          : 'تعذر الدخول من هذه البوابة.'
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const refreshPortal = async () => {
+    if (!portal) return;
+    await resolvePortal(portal);
+  };
+
+  const signOut = async () => {
+    await auth.signOut();
+    sessionStorage.removeItem('hadham.portal');
+    setUser(null);
+    setMe(null);
+    setPortal(null);
+  };
+
+  if (busy)
+    return (
+      <div className="center-screen">
+        <div className="loader" />
+        <p>تهيئة حذام…</p>
+      </div>
+    );
+
+  if (!user) {
+    return (
+      <Landing
+        onSignIn={signIn}
+        notice={notice}
+        verifySeed={verifySeed}
+      />
+    );
+  }
+
+  if (me?.profile?.role === 'platform_admin') {
+    return (
+      <PlatformAdminDashboard
+        profile={{
+          email: me.profile.email,
+          name: me.profile.name,
+        }}
+        onSignOut={signOut}
+      />
+    );
+  }
+
+  if (!me?.onboarded) {
+    if (portal !== 'school' && portal !== 'individual') {
+      return (
+        <div className="center-screen">
+          <div className="notice error">
+            لا يمكن إنشاء اشتراك من بوابة مدير المنصة.
+          </div>
+          <Button tone="ghost" onClick={signOut}>
+            العودة إلى صفحة الدخول
+          </Button>
+        </div>
+      );
+    }
+
+    return (
+      <Onboarding
+        accountType={portal}
+        userName={user.name || ''}
+        onDone={refreshPortal}
+        onSignOut={signOut}
+      />
+    );
+  }
+
+  return <Workspace me={me} onSignOut={signOut} />;
+}
+
+function Landing({
+  onSignIn,
+  notice,
+  verifySeed,
+}: {
+  onSignIn: (portal: PortalKind) => void;
+  notice: string;
+  verifySeed: { code: string; token: string };
+}) {
+  const [showVerify, setShowVerify] = useState(Boolean(verifySeed.code));
+
+  return (
+    <main className="login-page">
+      <header className="login-topbar">
+        <Brand />
+        <button
+          className="text-link"
+          onClick={() => setShowVerify(value => !value)}
+        >
+          تحقق من مستند
+        </button>
+      </header>
+
+      <section className="login-layout">
+        <div className="login-intro">
+          <span className="eyebrow">حذام | HADHAM</span>
+          <h1>
+            دخول واحد.
+            <br />
+            <span>صلاحيات منفصلة بصرامة.</span>
+          </h1>
+          <p>
+            اختر البوابة المسجلة لحسابك. اختيار البوابة لا يمنح أي صلاحية؛
+            حذام يتحقق من نوع الحساب ودوره على الخادم قبل فتح لوحة التحكم.
+          </p>
+          <div className="login-trust-row">
+            <span><ShieldCheck size={15} /> فصل بين الأدوار</span>
+            <span><Fingerprint size={15} /> سجل تدقيق</span>
+            <span><FileCheck2 size={15} /> مستندات معزولة</span>
+          </div>
+        </div>
+
+        <Card className="login-access-card">
+          <span className="eyebrow">بوابة الدخول</span>
+          <h2>اختر نوع حسابك</h2>
+          <p className="login-card-copy">
+            سيُسمح بالدخول فقط إذا كان الحساب مسجلاً في البوابة المختارة.
+          </p>
+
+          <div className="portal-options">
+            <button
+              className="portal-option platform"
+              onClick={() => onSignIn('platform')}
+            >
+              <div className="portal-icon"><ShieldCheck size={22} /></div>
+              <div>
+                <strong>مدير المنصة</strong>
+                <span>الإدارة المركزية والمشتركون</span>
+              </div>
+              <LogIn size={18} />
+            </button>
+
+            <button
+              className="portal-option school"
+              onClick={() => onSignIn('school')}
+            >
+              <div className="portal-icon"><Users size={22} /></div>
+              <div>
+                <strong>المدارس</strong>
+                <span>مدير المدرسة والمعلمون التابعون لها</span>
+              </div>
+              <LogIn size={18} />
+            </button>
+
+            <button
+              className="portal-option individual"
+              onClick={() => onSignIn('individual')}
+            >
+              <div className="portal-icon"><PenLine size={22} /></div>
+              <div>
+                <strong>الأفراد</strong>
+                <span>اشتراك فردي مستقل</span>
+              </div>
+              <LogIn size={18} />
+            </button>
+          </div>
+
+          <div className="portal-security-note">
+            <ShieldCheck size={16} />
+            <span>
+              لا يمكن للحساب نفسه الجمع بين إدارة المنصة واشتراك مدرسة أو
+              فرد. كما لا يمكن لحساب فرد الدخول إلى المدرسة أو العكس.
+            </span>
+          </div>
+
+          {notice && <div className="notice error">{notice}</div>}
+        </Card>
+      </section>
+
+      {showVerify && (
+        <div className="login-verify-wrap">
+          <VerifyPanel initial={verifySeed} />
+        </div>
+      )}
+    </main>
+  );
+}
+
+function Brand() {
+  return (
+    <div className="brand">
+      <div className="brand-mark">ح</div>
+      <div>
+        <strong>حذام</strong>
+        <small>HADHAM</small>
+      </div>
+    </div>
+  );
+}
+
+function Onboarding({
+  accountType,
+  userName,
+  onDone,
+  onSignOut,
+}: {
+  accountType: 'school' | 'individual';
+  userName: string;
+  onDone: () => Promise<void>;
+  onSignOut: () => Promise<void>;
+}) {
+  const [fullName, setFullName] = useState(userName);
+  const [school, setSchool] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [errorText, setErrorText] = useState('');
+
+  const submit = async () => {
+    setBusy(true);
+    setErrorText('');
+    try {
+      await api.post('/api/onboarding', {
+        accountType,
+        fullName,
+        organizationName:
+          accountType === 'school' ? school : fullName,
+      });
+      await onDone();
+    } catch (err: unknown) {
+      setErrorText(
+        err instanceof Error ? err.message : 'تعذر إعداد الحساب'
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="onboarding">
+      <Card className="onboard-card">
+        <Brand />
+        <div className="fixed-portal-badge">
+          <ShieldCheck size={16} />
+          {accountType === 'school' ? 'بوابة المدارس' : 'بوابة الأفراد'}
+        </div>
+        <h1>
+          {accountType === 'school'
+            ? 'إعداد حساب المدرسة'
+            : 'إعداد الحساب الفردي'}
+        </h1>
+        <p>
+          نوع الحساب تم تحديده من بوابة الدخول ولا يمكن تغييره من هذه
+          الصفحة، وذلك لمنع تداخل الأدوار.
+        </p>
+
+        <div className="form-stack">
+          <label>
+            الاسم الكامل
+            <input
+              value={fullName}
+              onChange={event => setFullName(event.target.value)}
+            />
+          </label>
+
+          {accountType === 'school' && (
+            <label>
+              اسم المدرسة
+              <input
+                value={school}
+                onChange={event => setSchool(event.target.value)}
+                placeholder="مثال: ابتدائية ..."
+              />
+            </label>
+          )}
+
+          {errorText && <div className="notice error">{errorText}</div>}
+
+          <Button
+            disabled={
+              busy ||
+              !fullName ||
+              (accountType === 'school' && !school)
+            }
+            onClick={submit}
+          >
+            {busy
+              ? 'جارٍ الحفظ…'
+              : accountType === 'school'
+                ? 'إنشاء حساب المدرسة'
+                : 'إنشاء الحساب الفردي'}
+          </Button>
+        </div>
+
+        <button className="text-link muted" onClick={onSignOut}>
+          العودة إلى صفحة الدخول
+        </button>
+      </Card>
+    </div>
+  );
+}
+
+function Workspace({
+  me,
+  onSignOut,
+}: {
+  me: MeData;
+  onSignOut: () => Promise<void>;
+}) {
+  const [page, setPage] = useState<
+    'dashboard' | 'documents' | 'new' | 'members' | 'storage' | 'verify'
+  >('dashboard');
+  const [documents, setDocuments] = useState<DocSummary[]>([]);
+  const [members, setMembers] = useState<Member[]>([]);
+  const [selected, setSelected] = useState<string | null>(null);
+  const profile = me.profile!;
+  const org = me.org!;
+  const owner = profile.role === 'owner';
+
+  const loadDocuments = async () => {
+    const res = await api.get('/api/documents');
+    setDocuments(res.data.documents as DocSummary[]);
+  };
+
+  const loadMembers = async () => {
+    if (!owner || profile.accountType !== 'school') return;
+    const res = await api.get('/api/members');
+    setMembers(res.data.members as Member[]);
+  };
+
+  useEffect(() => {
+    loadDocuments().catch(() => undefined);
+    loadMembers().catch(() => undefined);
+  }, []);
+
+  if (selected) {
+    return (
+      <DocumentView
+        docId={selected}
+        me={me}
+        onBack={() => {
+          setSelected(null);
+          loadDocuments().catch(() => undefined);
+        }}
+      />
+    );
+  }
+
+  const nav = [
+    { key: 'dashboard', label: 'لوحة القيادة', icon: LayoutDashboard },
+    { key: 'documents', label: owner ? 'المستندات' : 'مستنداتي', icon: Files },
+    ...(owner ? [{ key: 'new', label: 'معاملة جديدة', icon: FilePlus2 }] : []),
+    ...(owner && profile.accountType === 'school'
+      ? [{ key: 'members', label: 'المعلمون', icon: Users }]
+      : []),
+    { key: 'storage', label: 'التخزين والأرشفة', icon: Cloud },
+    { key: 'verify', label: 'التحقق', icon: ShieldCheck },
+  ] as const;
+
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
+        <Brand />
+        <div className="org-chip">
+          <span>{org.name}</span>
+          <small>
+            {profile.accountType === 'individual'
+              ? 'مشترك فردي'
+              : profile.role === 'owner'
+                ? 'مدير المدرسة'
+                : 'معلم'}
+          </small>
+        </div>
+        <nav>
+          {nav.map(item => {
+            const Icon = item.icon;
+            return (
+              <button
+                key={item.key}
+                className={page === item.key ? 'nav-item active' : 'nav-item'}
+                onClick={() => setPage(item.key)}
+              >
+                <Icon size={19} />
+                {item.label}
+              </button>
+            );
+          })}
+        </nav>
+        <button className="nav-item signout" onClick={onSignOut}>
+          <LogOut size={19} /> تسجيل الخروج
+        </button>
+      </aside>
+      <main className="workspace">
+        <header className="workspace-head">
+          <div>
+            <span className="eyebrow">حذام · {org.name}</span>
+            <h1>{nav.find(n => n.key === page)?.label}</h1>
+          </div>
+          <div className="avatar">{profile.name.slice(0, 1)}</div>
+        </header>
+
+        {page === 'dashboard' && (
+          <Dashboard
+            documents={documents}
+            members={members}
+            owner={owner}
+            onOpen={setSelected}
+          />
+        )}
+        {page === 'documents' && (
+          <Documents documents={documents} onOpen={setSelected} />
+        )}
+        {page === 'new' && owner && (
+          <NewDocument
+            me={me}
+            members={members}
+            onCreated={async id => {
+              await loadDocuments();
+              setSelected(id);
+            }}
+          />
+        )}
+        {page === 'members' && owner && profile.accountType === 'school' && (
+          <Members members={members} onChanged={loadMembers} />
+        )}
+        {page === 'storage' && <StoragePanel />}
+        {page === 'verify' && <VerifyPanel initial={{ code: '', token: '' }} />}
+      </main>
+    </div>
+  );
+}
+
+function Dashboard({
+  documents,
+  members,
+  owner,
+  onOpen,
+}: {
+  documents: DocSummary[];
+  members: Member[];
+  owner: boolean;
+  onOpen: (id: string) => void;
+}) {
+  const completed = documents.filter(d => d.status === 'completed').length;
+  const pending = documents.filter(
+    d => d.status === 'awaiting_signatures'
+  ).length;
+  const overdue = documents.filter(
+    d =>
+      d.status === 'awaiting_signatures' &&
+      d.dueDate &&
+      new Date(d.dueDate) < new Date()
+  ).length;
+  return (
+    <>
+      <div className="metric-grid">
+        <Card>
+          <span>إجمالي المستندات</span>
+          <strong>{documents.length}</strong>
+          <Files />
+        </Card>
+        <Card>
+          <span>بانتظار التوقيع</span>
+          <strong>{pending}</strong>
+          <PenLine />
+        </Card>
+        <Card>
+          <span>مكتملة</span>
+          <strong>{completed}</strong>
+          <CheckCircle2 />
+        </Card>
+        <Card>
+          <span>{owner ? 'المعلمون النشطون' : 'المتأخرة'}</span>
+          <strong>
+            {owner
+              ? members.filter(m => m.status === 'active').length
+              : overdue}
+          </strong>
+          <Users />
+        </Card>
+      </div>
+      <Card>
+        <div className="section-title">
+          <div>
+            <span className="eyebrow">آخر النشاط</span>
+            <h2>أحدث المعاملات</h2>
+          </div>
+        </div>
+        <DocumentTable documents={documents.slice(0, 7)} onOpen={onOpen} />
+      </Card>
+    </>
+  );
+}
+
+function Documents({
+  documents,
+  onOpen,
+}: {
+  documents: DocSummary[];
+  onOpen: (id: string) => void;
+}) {
+  return (
+    <Card>
+      <div className="section-title">
+        <h2>جميع المستندات</h2>
+        <span>{documents.length} مستند</span>
+      </div>
+      <DocumentTable documents={documents} onOpen={onOpen} />
+    </Card>
+  );
+}
+
+function DocumentTable({
+  documents,
+  onOpen,
+}: {
+  documents: DocSummary[];
+  onOpen: (id: string) => void;
+}) {
+  if (!documents.length)
+    return (
+      <div className="empty">
+        <Files />
+        <strong>لا توجد مستندات بعد</strong>
+        <span>ستظهر المعاملات هنا عند إنشائها أو إسنادها إليك.</span>
+      </div>
+    );
+  return (
+    <div className="doc-list">
+      {documents.map(doc => (
+        <button
+          className="doc-row"
+          key={doc.docId}
+          onClick={() => onOpen(doc.docId)}
+        >
+          <div className="doc-icon">
+            <FileCheck2 />
+          </div>
+          <div className="doc-main">
+            <strong>{doc.title}</strong>
+            <span>
+              {doc.code} · {doc.category}
+            </span>
+          </div>
+          <div className="progress-mini">
+            <span>
+              {doc.signersCompleted}/{doc.signersTotal}
+            </span>
+            <div>
+              <i
+                style={{
+                  width: `${doc.signersTotal ? (doc.signersCompleted / doc.signersTotal) * 100 : 0}%`,
+                }}
+              />
+            </div>
+          </div>
+          <span className={`status status-${doc.status}`}>
+            {statusLabel[doc.status]}
+          </span>
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function Members({
+  members,
+  onChanged,
+}: {
+  members: Member[];
+  onChanged: () => Promise<void>;
+}) {
+  return <MemberManagement members={members} onChanged={onChanged} />;
+
+  const [form, setForm] = useState({ name: '', email: '' });
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState('');
+  const add = async () => {
+    setBusy(true);
+    setNotice('');
+    try {
+      const res = await api.post('/api/members', form);
+      setNotice(
+        res.data.alreadyExists
+          ? 'المعلم موجود مسبقًا.'
+          : 'تمت إضافة المعلم. سيُفعّل تلقائيًا عند تسجيل الدخول بنفس البريد.'
+      );
+      setForm({ name: '', email: '' });
+      await onChanged();
+    } catch (err: unknown) {
+      setNotice(err instanceof Error ? err.message : 'تعذر إضافة المعلم');
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="two-col">
+      <Card>
+        <div className="section-title">
+          <h2>إضافة معلم</h2>
+          <UserPlus />
+        </div>
+        <div className="form-stack">
+          <label>
+            اسم المعلم
+            <input
+              value={form.name}
+              onChange={e => setForm({ ...form, name: e.target.value })}
+            />
+          </label>
+          <label>
+            البريد الإلكتروني
+            <input
+              type="email"
+              dir="ltr"
+              value={form.email}
+              onChange={e => setForm({ ...form, email: e.target.value })}
+            />
+          </label>
+          <Button disabled={busy || !form.name || !form.email} onClick={add}>
+            {busy ? 'جارٍ الإضافة…' : 'إضافة المعلم'}
+          </Button>
+          {notice && <div className="notice">{notice}</div>}
+        </div>
+      </Card>
+      <Card>
+        <div className="section-title">
+          <h2>المعلمون</h2>
+          <span>{members.length}</span>
+        </div>
+        <div className="member-list">
+          {members.map(m => (
+            <div className="member-row" key={m.id}>
+              <div className="avatar small">{m.name.slice(0, 1)}</div>
+              <div>
+                <strong>{m.name}</strong>
+                <span dir="ltr">{m.email}</span>
+              </div>
+              <span
+                className={
+                  m.status === 'active' ? 'member-state active' : 'member-state'
+                }
+              >
+                {m.status === 'active' ? 'نشط' : 'بانتظار الدخول'}
+              </span>
+            </div>
+          ))}
+          {!members.length && (
+            <div className="empty compact">لم تتم إضافة معلمين بعد.</div>
+          )}
+        </div>
+      </Card>
+    </div>
+  );
+}
+
+function NewDocument({
+  me,
+  members,
+  onCreated,
+}: {
+  me: MeData;
+  members: Member[];
+  onCreated: (id: string) => Promise<void>;
+}) {
+  const owner = me.profile!;
+  const candidates = useMemo(
+    () => [
+      { email: owner.email, name: owner.name, status: 'active' },
+      ...members,
+    ],
+    [owner.email, owner.name, members]
+  );
+  const [form, setForm] = useState({
+    title: '',
+    category: 'تعميم',
+    description: '',
+    dueDate: '',
+  });
+  const [file, setFile] = useState<File | null>(null);
+  const [selected, setSelected] = useState<
+    Record<string, { name: string; action: 'sign' | 'approve' | 'acknowledge' }>
+  >({});
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState('');
+
+  const toggle = (email: string, name: string) => {
+    const copy = { ...selected };
+    if (copy[email]) delete copy[email];
+    else copy[email] = { name, action: 'sign' };
+    setSelected(copy);
+  };
+
+  const submit = async () => {
+    if (!file) return;
+    setBusy(true);
+    setNotice('');
+    try {
+      if (file.size > 3 * 1024 * 1024)
+        throw new Error('الحد الحالي للملف 3 MB.');
+      const pdfBase64 = await readFileBase64(file);
+      const signers = Object.entries(selected).map(([email, value]) => ({
+        email,
+        name: value.name,
+        action: value.action,
+      }));
+      const res = await api.post('/api/documents', {
+        ...form,
+        fileName: file.name,
+        pdfBase64,
+        signers,
+      });
+      await onCreated(res.data.document.docId as string);
+    } catch (err: unknown) {
+      setNotice(err instanceof Error ? err.message : 'تعذر إنشاء المعاملة');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="new-doc-grid">
+      <Card>
+        <div className="section-title">
+          <h2>بيانات المعاملة</h2>
+          <FilePlus2 />
+        </div>
+        <div className="form-stack">
+          <label>
+            عنوان المستند
+            <input
+              value={form.title}
+              onChange={e => setForm({ ...form, title: e.target.value })}
+            />
+          </label>
+          <div className="form-row">
+            <label>
+              التصنيف
+              <select
+                value={form.category}
+                onChange={e => setForm({ ...form, category: e.target.value })}
+              >
+                <option>تعميم</option>
+                <option>قرار</option>
+                <option>محضر</option>
+                <option>إقرار</option>
+                <option>نموذج</option>
+                <option>أخرى</option>
+              </select>
+            </label>
+            <label>
+              تاريخ الاستحقاق
+              <input
+                type="date"
+                value={form.dueDate}
+                onChange={e => setForm({ ...form, dueDate: e.target.value })}
+              />
+            </label>
+          </div>
+          <label>
+            وصف اختياري
+            <textarea
+              rows={3}
+              value={form.description}
+              onChange={e => setForm({ ...form, description: e.target.value })}
+            />
+          </label>
+          <label>
+            ملف PDF
+            <input
+              type="file"
+              accept="application/pdf"
+              onChange={e => setFile(e.target.files?.[0] || null)}
+            />
+          </label>
+          <small className="helper">
+            نسخة المعاينة الحالية تقبل ملفات PDF حتى 3 MB.
+          </small>
+        </div>
+      </Card>
+      <Card>
+        <div className="section-title">
+          <h2>الأطراف بالترتيب</h2>
+          <span>{Object.keys(selected).length} محدد</span>
+        </div>
+        <div className="signer-picker">
+          {candidates.map(person => {
+            const checked = Boolean(selected[person.email]);
+            return (
+              <div
+                className={checked ? 'picker-row selected' : 'picker-row'}
+                key={person.email}
+              >
+                <input
+                  type="checkbox"
+                  checked={checked}
+                  onChange={() => toggle(person.email, person.name)}
+                />
+                <div>
+                  <strong>{person.name}</strong>
+                  <span dir="ltr">{person.email}</span>
+                </div>
+                {checked && (
+                  <select
+                    value={selected[person.email].action}
+                    onChange={e =>
+                      setSelected({
+                        ...selected,
+                        [person.email]: {
+                          ...selected[person.email],
+                          action: e.target.value as
+                            | 'sign'
+                            | 'approve'
+                            | 'acknowledge',
+                        },
+                      })
+                    }
+                  >
+                    <option value="sign">توقيع</option>
+                    <option value="approve">اعتماد</option>
+                    <option value="acknowledge">إقرار بالاطلاع</option>
+                  </select>
+                )}
+              </div>
+            );
+          })}
+        </div>
+        <div className="action-help-grid">
+          <div>
+            <strong>التوقيع</strong>
+            <span>يضيف توقيع الشخص المرئي إلى ملف PDF.</span>
+          </div>
+          <div>
+            <strong>الاعتماد</strong>
+            <span>يسجل موافقة الشخص الرسمية على المستند دون إضافة صورة توقيع.</span>
+          </div>
+          <div>
+            <strong>الإقرار بالاطلاع</strong>
+            <span>يثبت أن الشخص اطلع على المستند، ولا يعني موافقته على محتواه.</span>
+          </div>
+        </div>
+        {notice && <div className="notice error">{notice}</div>}
+        <Button
+          className="wide"
+          disabled={
+            busy || !form.title || !file || !Object.keys(selected).length
+          }
+          onClick={submit}
+        >
+          {busy ? 'جارٍ إنشاء المعاملة…' : 'إنشاء وإرسال'}
+        </Button>
+      </Card>
+    </div>
+  );
+}
+
+function DocumentView({
+  docId,
+  me,
+  onBack,
+}: {
+  docId: string;
+  me: MeData;
+  onBack: () => void;
+}) {
+  const [doc, setDoc] = useState<DocumentDetail | null>(null);
+  const [fileUrl, setFileUrl] = useState('');
+  const [nextSignerEmail, setNextSignerEmail] = useState<string | null>(null);
+  const [auditRows, setAuditRows] = useState<Array<Record<string, unknown>>>(
+    []
+  );
+  const [showAudit, setShowAudit] = useState(false);
+  const [busy, setBusy] = useState(true);
+  const [notice, setNotice] = useState('');
+  const [pageCount, setPageCount] = useState(1);
+  const [pageSizes, setPageSizes] = useState<Array<{ width: number; height: number }>>([]);
+  const [pdfSource, setPdfSource] = useState('');
+  const [signaturePayload, setSignaturePayload] = useState<SignaturePlacementPayload | null>(null);
+  const [previewUrl, setPreviewUrl] = useState('');
+  const [showPreview, setShowPreview] = useState(false);
+
+  const load = async () => {
+    const res = await api.get(`/api/documents/${docId}`);
+    setDoc(res.data.document as DocumentDetail);
+    setFileUrl(res.data.fileUrl as string);
+    setNextSignerEmail(res.data.nextSignerEmail as string | null);
+    setPageCount(Number(res.data.pageCount || 1));
+    setPageSizes((res.data.pageSizes || []) as Array<{ width: number; height: number }>);
+
+    const loadedDoc = res.data.document as DocumentDetail;
+    const loadedNextSigner = String(res.data.nextSignerEmail || '');
+    const currentSigner = loadedDoc.signers.find(
+      s => s.email.toLowerCase() === me.profile!.email.toLowerCase()
+    );
+    const shouldLoadSignaturePdf =
+      currentSigner?.action === 'sign' &&
+      currentSigner.status === 'pending' &&
+      loadedNextSigner.toLowerCase() === me.profile!.email.toLowerCase();
+
+    if (shouldLoadSignaturePdf) {
+      try {
+        const pdfRes = await api.get(
+          `/api/documents/${docId}/pdf-source`
+        );
+        setPdfSource(String(pdfRes.data.pdfBase64 || ''));
+      } catch {
+        setPdfSource('');
+      }
+    } else {
+      setPdfSource('');
+    }
+
+    setBusy(false);
+  };
+
+  useEffect(() => {
+    load().catch(() => {
+      setNotice('تعذر فتح المستند');
+      setBusy(false);
+    });
+  }, [docId]);
+
+  const previewSignature = async () => {
+    if (!doc || !signaturePayload) {
+      setNotice('حدد التوقيع ومكانه أولًا.');
+      return;
+    }
+    setBusy(true);
+    setNotice('');
+    try {
+      const res = await api.post(
+        `/api/documents/${doc.docId}/preview-signature`,
+        signaturePayload
+      );
+      const url = String(res.data.previewUrl || '');
+      if (!url) throw new Error('تعذر إنشاء رابط المعاينة');
+      setPreviewUrl(url);
+      setShowPreview(true);
+    } catch (err: unknown) {
+      setNotice(
+        err instanceof Error ? err.message : 'تعذر إنشاء المعاينة'
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const act = async () => {
+    if (!doc) return;
+    const mine = doc.signers.find(
+      s => s.email.toLowerCase() === me.profile!.email.toLowerCase()
+    );
+    if (mine?.action === 'sign' && !signaturePayload) {
+      setNotice('ارسم توقيعك أو ارفع صورة التوقيع وحدد مكانه قبل التأكيد.');
+      return;
+    }
+    if (mine?.action === 'sign' && !previewUrl) {
+      setNotice('يجب معاينة التوقيع على المستند قبل اعتماده.');
+      return;
+    }
+    setBusy(true);
+    setNotice('');
+    try {
+      const payload = mine?.action === 'sign' ? signaturePayload : {};
+      await api.post(`/api/documents/${doc.docId}/act`, payload);
+      setSignaturePayload(null);
+      setPreviewUrl('');
+      setShowPreview(false);
+      await load();
+      setNotice('تم تسجيل الإجراء بنجاح.');
+    } catch (err: unknown) {
+      setNotice(err instanceof Error ? err.message : 'تعذر تنفيذ الإجراء');
+      setBusy(false);
+    }
+  };
+
+  const loadAudit = async () => {
+    const res = await api.get(`/api/documents/${docId}/audit`);
+    setAuditRows(res.data.audit as Array<Record<string, unknown>>);
+    setShowAudit(true);
+  };
+
+  if (busy && !doc)
+    return (
+      <div className="center-screen">
+        <div className="loader" />
+      </div>
+    );
+  if (!doc)
+    return (
+      <div className="workspace">
+        <Button tone="ghost" onClick={onBack}>
+          عودة
+        </Button>
+        <div className="notice error">{notice}</div>
+      </div>
+    );
+
+  const mine = doc.signers.find(
+    s => s.email.toLowerCase() === me.profile!.email.toLowerCase()
+  );
+  const canAct =
+    mine?.status === 'pending' &&
+    nextSignerEmail?.toLowerCase() === me.profile!.email.toLowerCase();
+  const verifyUrl = `${window.location.origin}${window.location.pathname}#verify?code=${encodeURIComponent(doc.code)}&token=${encodeURIComponent(doc.verificationToken)}`;
+
+  return (
+    <div className="workspace document-screen">
+      <header className="detail-head">
+        <Button tone="ghost" onClick={onBack}>
+          ← رجوع
+        </Button>
+        <div className="detail-title">
+          <span className="eyebrow">{doc.code}</span>
+          <h1>{doc.title}</h1>
+          <span className={`status status-${doc.status}`}>
+            {statusLabel[doc.status]}
+          </span>
+        </div>
+        <Button tone="ghost" onClick={loadAudit}>
+          سجل التدقيق
+        </Button>
+      </header>
+
+      <div
+        className={
+          canAct && mine?.action === 'sign'
+            ? 'document-layout signing-mode'
+            : 'document-layout'
+        }
+      >
+        <div
+          className={
+            canAct && mine?.action === 'sign'
+              ? 'pdf-panel interactive-signing-panel'
+              : 'pdf-panel'
+          }
+        >
+          {canAct && mine?.action === 'sign' && pdfSource ? (
+            <SignatureEditor
+              pdfBase64={pdfSource}
+              pageCount={pageCount}
+              pageSizes={pageSizes}
+              onChange={payload => {
+                setSignaturePayload(payload);
+                setPreviewUrl('');
+              }}
+            />
+          ) : fileUrl ? (
+            <iframe title="معاينة المستند" src={fileUrl} />
+          ) : (
+            <div className="empty">تعذر إنشاء رابط المعاينة.</div>
+          )}
+        </div>
+        <div className="detail-side">
+          <Card>
+            <div className="signer-card-head">
+              <div>
+                <span className="eyebrow">تسلسل الموقعين</span>
+                <h3>حالة جميع الأطراف</h3>
+              </div>
+              <div className="signer-counts">
+                <span><b>{doc.signers.filter(s => s.status === 'completed').length}</b> تم</span>
+                <span><b>{doc.signers.filter(s => s.status === 'pending').length}</b> متبقٍ</span>
+              </div>
+            </div>
+            <div className="signer-progress-track">
+              <i
+                style={{
+                  width: `${doc.signers.length ? (doc.signers.filter(s => s.status === 'completed').length / doc.signers.length) * 100 : 0}%`,
+                }}
+              />
+            </div>
+            <div className="timeline signer-timeline">
+              {[...doc.signers]
+                .sort((a, b) => a.order - b.order)
+                .map(s => {
+                  const isCurrent =
+                    s.status === 'pending' &&
+                    nextSignerEmail?.toLowerCase() === s.email.toLowerCase();
+                  const doneLabel =
+                    s.action === 'sign'
+                      ? 'وقّع'
+                      : s.action === 'approve'
+                        ? 'اعتمد'
+                        : 'أقر بالاطلاع';
+                  return (
+                    <div
+                      className={
+                        s.status === 'completed'
+                          ? 'time-row done'
+                          : isCurrent
+                            ? 'time-row current'
+                            : 'time-row'
+                      }
+                      key={s.email}
+                    >
+                      <div className="time-dot">
+                        {s.status === 'completed' ? '✓' : s.order}
+                      </div>
+                      <div className="signer-row-main">
+                        <div>
+                          <strong>{s.name}</strong>
+                          <span>{actionLabel[s.action]} · الترتيب {s.order}</span>
+                        </div>
+                        <span
+                          className={
+                            s.status === 'completed'
+                              ? 'signer-state done'
+                              : isCurrent
+                                ? 'signer-state current'
+                                : 'signer-state pending'
+                          }
+                        >
+                          {s.status === 'completed'
+                            ? doneLabel
+                            : isCurrent
+                              ? 'دوره الآن'
+                              : 'لم يوقع بعد'}
+                        </span>
+                        {s.status === 'completed' && (
+                          <small>{formatDate(s.actedAt)}</small>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+            </div>
+          </Card>
+
+          <AcknowledgmentRoster
+            signers={doc.signers}
+            code={doc.code}
+            title={doc.title}
+            category={doc.category}
+            createdAt={doc.createdAt}
+            organizationName={me.org?.name || ''}
+            isOwner={me.profile!.role === 'owner'}
+          />
+
+          {canAct && (
+            <Card className="action-card">
+              <h3>
+                {mine?.action === 'sign'
+                  ? 'وقّع المستند'
+                  : mine?.action === 'approve'
+                    ? 'اعتماد المستند'
+                    : 'الإقرار بالاطلاع'}
+              </h3>
+              {mine?.action === 'sign' && (
+                <>
+                  <div className="notice direct-signing-note">
+                    حرّك التوقيع وغيّر حجمه مباشرة فوق صفحة PDF في الجهة المقابلة، ثم أنشئ المعاينة النهائية.
+                  </div>
+                  <Button
+                    className="wide"
+                    disabled={busy || !signaturePayload}
+                    onClick={previewSignature}
+                  >
+                    {busy ? 'جارٍ تجهيز المعاينة…' : 'معاينة نهائية قبل الاعتماد'}
+                  </Button>
+                  <small className="preview-helper">
+                    أي تعديل بعد المعاينة يلغيها تلقائيًا ويستلزم معاينة جديدة.
+                  </small>
+                </>
+              )}
+              {mine?.action !== 'sign' && (
+                <Button className="wide" disabled={busy} onClick={act}>
+                  {busy ? 'جارٍ الحفظ…' : 'تأكيد الإجراء'}
+                </Button>
+              )}
+            </Card>
+          )}
+
+          {!canAct && mine?.status === 'pending' && (
+            <div className="notice">
+              المستند بانتظار الطرف السابق في التسلسل.
+            </div>
+          )}
+          {mine?.status === 'completed' && (
+            <div className="notice success">اكتمل الإجراء المطلوب منك.</div>
+          )}
+          {notice && <div className="notice">{notice}</div>}
+
+          <Card>
+            <span className="eyebrow">التحقق</span>
+            <div className="hash-box">
+              <small>SHA-256 للأصل</small>
+              <code>{doc.originalHash}</code>
+            </div>
+            {doc.finalHash && (
+              <div className="hash-box">
+                <small>SHA-256 للنسخة النهائية</small>
+                <code>{doc.finalHash}</code>
+              </div>
+            )}
+            <Button
+              tone="ghost"
+              className="wide"
+              onClick={() => navigator.clipboard.writeText(verifyUrl)}
+            >
+              نسخ رابط التحقق
+            </Button>
+          </Card>
+        </div>
+      </div>
+
+      {showPreview && previewUrl && (
+        <div className="modal-backdrop" onClick={() => setShowPreview(false)}>
+          <Card
+            className="modal signature-preview-modal"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="section-title">
+              <div>
+                <span className="eyebrow">معاينة قبل الاعتماد</span>
+                <h2>راجع مكان التوقيع وحجمه</h2>
+              </div>
+              <button
+                className="text-link"
+                onClick={() => setShowPreview(false)}
+              >
+                تعديل التوقيع
+              </button>
+            </div>
+            <div className="preview-pdf-frame">
+              <iframe
+                title="معاينة التوقيع"
+                src={`${previewUrl}#view=Fit`}
+              />
+            </div>
+            <div className="preview-confirm-bar">
+              <div>
+                <strong>هل التوقيع في المكان الصحيح؟</strong>
+                <span>لن يتم تثبيت التوقيع حتى تضغط اعتماد التوقيع.</span>
+              </div>
+              <Button disabled={busy} onClick={act}>
+                {busy ? 'جارٍ الاعتماد…' : 'اعتماد التوقيع'}
+              </Button>
+            </div>
+          </Card>
+        </div>
+      )}
+
+      {showAudit && (
+        <div className="modal-backdrop" onClick={() => setShowAudit(false)}>
+          <Card className="modal" onClick={e => e.stopPropagation()}>
+            <div className="section-title">
+              <h2>سجل التدقيق</h2>
+              <button className="text-link" onClick={() => setShowAudit(false)}>
+                إغلاق
+              </button>
+            </div>
+            <div className="audit-list">
+              {auditRows.map(row => (
+                <div key={String(row.id)}>
+                  <strong>{String(row.detail || row.event)}</strong>
+                  <span>
+                    {String(row.actorEmail || '')} ·{' '}
+                    {formatDate(String(row.at || ''))}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </Card>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function StoragePanel() {
+  const [data, setData] = useState<{
+    provider?: string;
+    state?: string;
+    targetPattern?: string;
+    note?: string;
+  } | null>(null);
+  useEffect(() => {
+    api
+      .get('/api/storage-connection')
+      .then(res => setData(res.data))
+      .catch(() => undefined);
+  }, []);
+  return (
+    <div className="two-col">
+      <Card className="storage-hero">
+        <div className="cloud-mark">
+          <Cloud />
+        </div>
+        <span className="eyebrow">التخزين الدائم</span>
+        <h2>OneDrive الخاص بالمشترك</h2>
+        <p>
+          حذام مصمم بحيث لا تتحول مساحة المنصة إلى أرشيف دائم. الأصل والنسخة
+          النهائية سينتقلان إلى حساب المشترك بعد اكتمال الربط.
+        </p>
+        <span className="status-pill warning">
+          يحتاج تسجيل تطبيق Microsoft Entra
+        </span>
+      </Card>
+      <Card>
+        <h3>المسار المقترح</h3>
+        <pre className="folder-tree">
+          حذام └── السنة └── نوع المستند └── رقم المعاملة ├── original.pdf └──
+          signed-final.pdf
+        </pre>
+        <div className="notice">{data?.note || 'جاري قراءة حالة الاتصال…'}</div>
+      </Card>
+    </div>
+  );
+}
+
+function VerifyPanel({
+  initial,
+}: {
+  initial: { code: string; token: string };
+}) {
+  const [code, setCode] = useState(initial.code);
+  const [token, setToken] = useState(initial.token);
+  const [result, setResult] = useState<Record<string, unknown> | null>(null);
+  const [notice, setNotice] = useState('');
+  const verify = async () => {
+    setNotice('');
+    setResult(null);
+    try {
+      const res = await api.get(
+        `/api/verify?code=${encodeURIComponent(code)}&token=${encodeURIComponent(token)}`
+      );
+      setResult(res.data.document as Record<string, unknown>);
+    } catch (err: unknown) {
+      setNotice(err instanceof Error ? err.message : 'تعذر التحقق');
+    }
+  };
+  return (
+    <Card className="verify-card">
+      <div className="section-title">
+        <div>
+          <span className="eyebrow">تحقق عام</span>
+          <h2>التحقق من مستند حذام</h2>
+        </div>
+        <ShieldCheck />
+      </div>
+      <div className="verify-form">
+        <label>
+          رقم المستند
+          <input
+            dir="ltr"
+            value={code}
+            onChange={e => setCode(e.target.value)}
+            placeholder="HDM-2026-000000"
+          />
+        </label>
+        <label>
+          رمز التحقق
+          <input
+            dir="ltr"
+            value={token}
+            onChange={e => setToken(e.target.value)}
+          />
+        </label>
+        <Button disabled={!code || !token} onClick={verify}>
+          تحقق
+        </Button>
+      </div>
+      {notice && <div className="notice error">{notice}</div>}
+      {result && (
+        <div className="verification-result">
+          <div className="verified-icon">
+            <ShieldCheck />
+          </div>
+          <div>
+            <span className="eyebrow">تم العثور على المستند</span>
+            <h3>{String(result.title)}</h3>
+            <p>
+              {String(result.code)} ·{' '}
+              {statusLabel[String(result.status)] || String(result.status)}
+            </p>
+          </div>
+          <div className="hash-box full">
+            <small>البصمة النهائية</small>
+            <code>{String(result.finalHash || result.originalHash || '')}</code>
+          </div>
+        </div>
+      )}
+    </Card>
+  );
+}
+
+export default App;
 
 
 ================================================================================================
 FILE: src/SignatureEditor.tsx
 ================================================================================================
-Read src/SignatureEditor.tsx.
+import {
+  getDocument,
+  GlobalWorkerOptions,
+  type PDFDocumentProxy,
+  type RenderTask,
+} from 'pdfjs-dist';
+import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import { Image as ImageIcon, Maximize2, Move, PenLine } from 'lucide-react';
+
+GlobalWorkerOptions.workerSrc = workerUrl;
+
+export type SignaturePlacementPayload = {
+  signatureDataUrl: string;
+  pageNumber: number;
+  width: number;
+  color: string;
+  source: 'draw' | 'image';
+  xRatio: number;
+  yRatio: number;
+  viewportWidth: number;
+  viewportHeight: number;
+  visualLeftRatio: number;
+  visualTopRatio: number;
+  visualWidthRatio: number;
+  visualHeightRatio: number;
+  pdfX: number;
+  pdfY: number;
+  pdfWidth: number;
+  pdfHeight: number;
+  pdfRotation: number;
+};
+
+type PageSize = { width: number; height: number };
+
+type Props = {
+  pdfBase64: string;
+  pageCount: number;
+  pageSizes: PageSize[];
+  onChange: (payload: SignaturePlacementPayload | null) => void;
+};
+
+const colors = [
+  { value: '#111827', label: 'أسود' },
+  { value: '#1d4ed8', label: 'أزرق' },
+  { value: '#14532d', label: 'أخضر داكن' },
+  { value: '#7f1d1d', label: 'عنابي' },
+];
+
+const hexToRgb = (hex: string) => {
+  const value = hex.replace('#', '');
+  return {
+    r: parseInt(value.slice(0, 2), 16),
+    g: parseInt(value.slice(2, 4), 16),
+    b: parseInt(value.slice(4, 6), 16),
+  };
+};
+
+const clamp = (value: number) => Math.max(0, Math.min(1, value));
+
+const decodeBase64 = (value: string) => {
+  const binary = atob(value);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+};
+
+const trimSignatureCanvas = (canvas: HTMLCanvasElement) => {
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return { dataUrl: canvas.toDataURL('image/png'), aspect: canvas.width / Math.max(1, canvas.height) };
+  const image = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  let minX = canvas.width, minY = canvas.height, maxX = -1, maxY = -1;
+  for (let y = 0; y < canvas.height; y += 1) for (let x = 0; x < canvas.width; x += 1) {
+    const alpha = image.data[(y * canvas.width + x) * 4 + 3];
+    if (alpha <= 8) continue;
+    minX = Math.min(minX, x); minY = Math.min(minY, y); maxX = Math.max(maxX, x); maxY = Math.max(maxY, y);
+  }
+  if (maxX < minX || maxY < minY) return { dataUrl: '', aspect: canvas.width / Math.max(1, canvas.height) };
+  const padding = 14;
+  const sx = Math.max(0, minX - padding), sy = Math.max(0, minY - padding);
+  const ex = Math.min(canvas.width - 1, maxX + padding), ey = Math.min(canvas.height - 1, maxY + padding);
+  const sw = Math.max(1, ex - sx + 1), sh = Math.max(1, ey - sy + 1);
+  const trimmed = document.createElement('canvas'); trimmed.width = sw; trimmed.height = sh;
+  trimmed.getContext('2d')?.drawImage(canvas, sx, sy, sw, sh, 0, 0, sw, sh);
+  return { dataUrl: trimmed.toDataURL('image/png'), aspect: sw / Math.max(1, sh) };
+};
+
+export function SignatureEditor({
+  pdfBase64,
+  pageCount,
+  pageSizes,
+  onChange,
+}: Props) {
+  const drawingCanvasRef = useRef<HTMLCanvasElement>(null);
+  const pdfCanvasRef = useRef<HTMLCanvasElement>(null);
+  const surfaceRef = useRef<HTMLDivElement>(null);
+  const overlayRef = useRef<HTMLDivElement>(null);
+  const drawing = useRef(false);
+  const dragging = useRef(false);
+  const resizing = useRef(false);
+  const dragOffset = useRef({ x: 0, y: 0 });
+  const resizeStart = useRef({ clientX: 0, widthPx: 0 });
+  const renderTask = useRef<RenderTask | null>(null);
+  const pageViewportRef = useRef<{
+    width: number;
+    height: number;
+    convertToPdfPoint: (x: number, y: number) => [number, number];
+  } | null>(null);
+
+  const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null);
+  const [pdfLoading, setPdfLoading] = useState(true);
+  const [source, setSource] = useState<'draw' | 'image'>('draw');
+  const [color, setColor] = useState('#111827');
+  const [pageNumber, setPageNumber] = useState(Math.max(1, pageCount));
+  const [width, setWidth] = useState(140);
+  const [hasInk, setHasInk] = useState(false);
+  const [signatureDataUrl, setSignatureDataUrl] = useState('');
+  const [signatureAspect, setSignatureAspect] = useState(900 / 260);
+  const [visualPageSize, setVisualPageSize] = useState<PageSize>({ width: 595, height: 842 });
+  const [xRatio, setXRatio] = useState(0.72);
+  const [yRatio, setYRatio] = useState(0.82);
+  const [notice, setNotice] = useState('');
+
+  useEffect(() => {
+    setPageNumber(current =>
+      Math.min(Math.max(1, current), Math.max(1, pageCount))
+    );
+  }, [pageCount]);
+
+  useEffect(() => {
+    const canvas = drawingCanvasRef.current;
+    if (!canvas) return;
+    canvas.width = 900;
+    canvas.height = 260;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.lineWidth = 5;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = color;
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    let loaded: PDFDocumentProxy | null = null;
+    const loadPdf = async () => {
+      if (!pdfBase64) {
+        setPdfLoading(false);
+        return;
+      }
+      setPdfLoading(true);
+      setNotice('');
+      try {
+        const task = getDocument({ data: decodeBase64(pdfBase64) });
+        loaded = await task.promise;
+        if (!cancelled) {
+          setPdfDoc(loaded);
+          setPdfLoading(false);
+        }
+      } catch {
+        if (!cancelled) {
+          setNotice('تعذر عرض صفحة PDF مباشرة.');
+          setPdfLoading(false);
+        }
+      }
+    };
+    loadPdf();
+    return () => {
+      cancelled = true;
+      renderTask.current?.cancel();
+      loaded?.destroy();
+    };
+  }, [pdfBase64]);
+
+  useEffect(() => {
+    if (!pdfDoc || !pdfCanvasRef.current || !surfaceRef.current) return;
+    let cancelled = false;
+
+    const renderPage = async () => {
+      const canvas = pdfCanvasRef.current;
+      const surface = surfaceRef.current;
+      if (!canvas || !surface) return;
+      try {
+        renderTask.current?.cancel();
+        const page = await pdfDoc.getPage(pageNumber);
+        if (cancelled) return;
+        const baseViewport = page.getViewport({ scale: 1 });
+        pageViewportRef.current = baseViewport;
+        setVisualPageSize({ width: baseViewport.width, height: baseViewport.height });
+        const availableWidth = Math.max(
+          280,
+          Math.min(880, surface.clientWidth || 720)
+        );
+        const scale = availableWidth / baseViewport.width;
+        const viewport = page.getViewport({ scale });
+        const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+        canvas.width = Math.floor(viewport.width * pixelRatio);
+        canvas.height = Math.floor(viewport.height * pixelRatio);
+        canvas.style.width = `${viewport.width}px`;
+        canvas.style.height = `${viewport.height}px`;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+        renderTask.current = page.render({
+          canvasContext: ctx,
+          viewport,
+          transform:
+            pixelRatio === 1
+              ? undefined
+              : [pixelRatio, 0, 0, pixelRatio, 0, 0],
+        });
+        await renderTask.current.promise;
+      } catch (err) {
+        if (
+          !cancelled &&
+          err instanceof Error &&
+          err.name !== 'RenderingCancelledException'
+        ) {
+          setNotice('تعذر تحديث معاينة صفحة PDF.');
+        }
+      }
+    };
+
+    const onResize = () => renderPage();
+    renderPage();
+    window.addEventListener('resize', onResize);
+    return () => {
+      cancelled = true;
+      renderTask.current?.cancel();
+      window.removeEventListener('resize', onResize);
+    };
+  }, [pdfDoc, pageNumber]);
+
+  const publish = (
+    nextDataUrl = signatureDataUrl,
+    overrides: Partial<Omit<SignaturePlacementPayload, 'signatureDataUrl'>> = {}
+  ) => {
+    if (!nextDataUrl) {
+      onChange(null);
+      return;
+    }
+    const surface = surfaceRef.current;
+    const overlay = overlayRef.current;
+    const viewport = pageViewportRef.current;
+    const surfaceRect = surface?.getBoundingClientRect();
+    const overlayRect = overlay?.getBoundingClientRect();
+    const visualLeftRatio = surfaceRect && overlayRect ? clamp((overlayRect.left - surfaceRect.left) / Math.max(1, surfaceRect.width)) : xRatio;
+    const visualTopRatio = surfaceRect && overlayRect ? clamp((overlayRect.top - surfaceRect.top) / Math.max(1, surfaceRect.height)) : yRatio;
+    const visualWidthRatio = surfaceRect && overlayRect ? clamp(overlayRect.width / Math.max(1, surfaceRect.width)) : 0;
+    const visualHeightRatio = surfaceRect && overlayRect ? clamp(overlayRect.height / Math.max(1, surfaceRect.height)) : 0;
+
+    let pdfX = 0;
+    let pdfY = 0;
+    let pdfWidth = 0;
+    let pdfHeight = 0;
+    let pdfRotation = 0;
+    if (surface && overlay && viewport) {
+      const surfaceWidth = Math.max(1, surface.clientWidth);
+      const surfaceHeight = Math.max(1, surface.clientHeight);
+      const left = overlay.offsetLeft;
+      const top = overlay.offsetTop;
+      const right = left + overlay.offsetWidth;
+      const bottom = top + overlay.offsetHeight;
+      const scaleX = viewport.width / surfaceWidth;
+      const scaleY = viewport.height / surfaceHeight;
+      const [ax, ay] = viewport.convertToPdfPoint(left * scaleX, top * scaleY);
+      const [bx, by] = viewport.convertToPdfPoint(right * scaleX, top * scaleY);
+      const [cx, cy] = viewport.convertToPdfPoint(left * scaleX, bottom * scaleY);
+      pdfX = cx;
+      pdfY = cy;
+      pdfWidth = Math.hypot(bx - ax, by - ay);
+      pdfHeight = Math.hypot(cx - ax, cy - ay);
+      const angle = Math.atan2(by - ay, bx - ax) * 180 / Math.PI;
+      pdfRotation = ((Math.round(angle / 90) * 90) % 360 + 360) % 360;
+    }
+
+    onChange({
+      signatureDataUrl: nextDataUrl,
+      pageNumber: overrides.pageNumber ?? pageNumber,
+      width: overrides.width ?? width,
+      color: overrides.color ?? color,
+      source: overrides.source ?? source,
+      xRatio: overrides.xRatio ?? xRatio,
+      yRatio: overrides.yRatio ?? yRatio,
+      viewportWidth: overrides.viewportWidth ?? visualPageSize.width,
+      viewportHeight: overrides.viewportHeight ?? visualPageSize.height,
+      visualLeftRatio: overrides.visualLeftRatio ?? visualLeftRatio,
+      visualTopRatio: overrides.visualTopRatio ?? visualTopRatio,
+      visualWidthRatio: overrides.visualWidthRatio ?? visualWidthRatio,
+      visualHeightRatio: overrides.visualHeightRatio ?? visualHeightRatio,
+      pdfX: overrides.pdfX ?? pdfX,
+      pdfY: overrides.pdfY ?? pdfY,
+      pdfWidth: overrides.pdfWidth ?? pdfWidth,
+      pdfHeight: overrides.pdfHeight ?? pdfHeight,
+      pdfRotation: overrides.pdfRotation ?? pdfRotation,
+    });
+  };
+
+  const updateSignatureFromCanvas = (nextSource: 'draw' | 'image') => {
+    const canvas = drawingCanvasRef.current;
+    if (!canvas) return;
+    const trimmed = trimSignatureCanvas(canvas);
+    if (!trimmed.dataUrl) return;
+    setSignatureDataUrl(trimmed.dataUrl);
+    setSignatureAspect(trimmed.aspect);
+    setHasInk(true);
+    setSource(nextSource);
+    publish(trimmed.dataUrl, { source: nextSource });
+  };
+
+  const point = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    const rect = event.currentTarget.getBoundingClientRect();
+    return {
+      x:
+        (event.clientX - rect.left) *
+        (event.currentTarget.width / rect.width),
+      y:
+        (event.clientY - rect.top) *
+        (event.currentTarget.height / rect.height),
+    };
+  };
+
+  const startDraw = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    if (source !== 'draw') return;
+    drawing.current = true;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    const ctx = event.currentTarget.getContext('2d');
+    const p = point(event);
+    ctx?.beginPath();
+    ctx?.moveTo(p.x, p.y);
+  };
+
+  const moveDraw = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!drawing.current || source !== 'draw') return;
+    const ctx = event.currentTarget.getContext('2d');
+    const p = point(event);
+    ctx?.lineTo(p.x, p.y);
+    ctx?.stroke();
+  };
+
+  const endDraw = () => {
+    if (!drawing.current) return;
+    drawing.current = false;
+    updateSignatureFromCanvas('draw');
+  };
+
+  const clear = () => {
+    const canvas = drawingCanvasRef.current;
+    if (!canvas) return;
+    canvas.getContext('2d')?.clearRect(0, 0, canvas.width, canvas.height);
+    setHasInk(false);
+    setSignatureDataUrl('');
+    setSignatureAspect(900 / 260);
+    setNotice('');
+    onChange(null);
+  };
+
+  const recolor = (nextColor: string) => {
+    const canvas = drawingCanvasRef.current;
+    const ctx = canvas?.getContext('2d');
+    if (!canvas || !ctx) return;
+    const rgb = hexToRgb(nextColor);
+    const image = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    for (let i = 0; i < image.data.length; i += 4) {
+      if (image.data[i + 3] === 0) continue;
+      image.data[i] = rgb.r;
+      image.data[i + 1] = rgb.g;
+      image.data[i + 2] = rgb.b;
+    }
+    ctx.putImageData(image, 0, 0);
+    ctx.strokeStyle = nextColor;
+    setColor(nextColor);
+    if (hasInk) {
+      const trimmed = trimSignatureCanvas(canvas);
+      if (!trimmed.dataUrl) return;
+      setSignatureDataUrl(trimmed.dataUrl);
+      setSignatureAspect(trimmed.aspect);
+      publish(trimmed.dataUrl, { color: nextColor });
+    }
+  };
+
+  const uploadImage = (file?: File) => {
+    if (!file) return;
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
+      setNotice('صيغة الصورة غير مدعومة. استخدم PNG أو JPG أو WebP.');
+      return;
+    }
+    if (file.size > 2 * 1024 * 1024) {
+      setNotice('حجم صورة التوقيع يجب ألا يتجاوز 2 MB.');
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      const image = new window.Image();
+      image.onload = () => {
+        const canvas = drawingCanvasRef.current;
+        const ctx = canvas?.getContext('2d');
+        if (!canvas || !ctx) return;
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        const maxWidth = canvas.width * 0.82;
+        const maxHeight = canvas.height * 0.72;
+        const scale = Math.min(
+          maxWidth / image.width,
+          maxHeight / image.height
+        );
+        const drawWidth = image.width * scale;
+        const drawHeight = image.height * scale;
+        const x = (canvas.width - drawWidth) / 2;
+        const y = (canvas.height - drawHeight) / 2;
+        ctx.drawImage(image, x, y, drawWidth, drawHeight);
+        const data = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const rgb = hexToRgb(color);
+        for (let i = 0; i < data.data.length; i += 4) {
+          const r = data.data[i];
+          const g = data.data[i + 1];
+          const b = data.data[i + 2];
+          const alpha = data.data[i + 3];
+          if (alpha === 0) continue;
+          const brightness = (r + g + b) / 3;
+          const darkness = 255 - brightness;
+          if (r > 240 && g > 240 && b > 240) {
+            data.data[i + 3] = 0;
+            continue;
+          }
+          data.data[i] = rgb.r;
+          data.data[i + 1] = rgb.g;
+          data.data[i + 2] = rgb.b;
+          data.data[i + 3] = Math.min(
+            alpha,
+            Math.max(45, Math.round(darkness * 5))
+          );
+        }
+        ctx.putImageData(data, 0, 0);
+        setNotice(
+          'تم تجهيز صورة التوقيع وإزالة الخلفية البيضاء قدر الإمكان.'
+        );
+        updateSignatureFromCanvas('image');
+      };
+      image.src = String(reader.result);
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const fallbackPageSize =
+    pageSizes[pageNumber - 1] ||
+    pageSizes[0] || { width: 595, height: 842 };
+  const pageSize = visualPageSize.width > 0 && visualPageSize.height > 0 ? visualPageSize : fallbackPageSize;
+  const widthPercent = Math.min(
+    48,
+    Math.max(10, (width / Math.max(1, pageSize.width)) * 100)
+  );
+  const heightPercent = Math.min(
+    35,
+    widthPercent *
+      (pageSize.width / Math.max(1, pageSize.height)) /
+      Math.max(0.1, signatureAspect)
+  );
+
+  const startDrag = (event: React.PointerEvent<HTMLDivElement>) => {
+    const surface = surfaceRef.current;
+    const overlay = overlayRef.current;
+    if (!surface || !overlay || resizing.current) return;
+    dragging.current = true;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    const rect = overlay.getBoundingClientRect();
+    dragOffset.current = {
+      x: event.clientX - rect.left,
+      y: event.clientY - rect.top,
+    };
+  };
+
+  const moveDrag = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (!dragging.current || resizing.current) return;
+    const surface = surfaceRef.current;
+    const overlay = overlayRef.current;
+    if (!surface || !overlay) return;
+    const surfaceRect = surface.getBoundingClientRect();
+    const overlayRect = overlay.getBoundingClientRect();
+    const maxX = Math.max(1, surfaceRect.width - overlayRect.width);
+    const maxY = Math.max(1, surfaceRect.height - overlayRect.height);
+    const left = Math.max(
+      0,
+      Math.min(
+        maxX,
+        event.clientX - surfaceRect.left - dragOffset.current.x
+      )
+    );
+    const top = Math.max(
+      0,
+      Math.min(
+        maxY,
+        event.clientY - surfaceRect.top - dragOffset.current.y
+      )
+    );
+    setXRatio(clamp(left / maxX));
+    setYRatio(clamp(top / maxY));
+  };
+
+  const endDrag = () => {
+    if (!dragging.current) return;
+    dragging.current = false;
+    if (signatureDataUrl) publish(signatureDataUrl, { xRatio, yRatio });
+  };
+
+  const startResize = (event: React.PointerEvent<HTMLButtonElement>) => {
+    event.stopPropagation();
+    const overlay = overlayRef.current;
+    if (!overlay) return;
+    resizing.current = true;
+    dragging.current = false;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    resizeStart.current = {
+      clientX: event.clientX,
+      widthPx: overlay.getBoundingClientRect().width,
+    };
+  };
+
+  const moveResize = (event: React.PointerEvent<HTMLButtonElement>) => {
+    if (!resizing.current) return;
+    event.stopPropagation();
+    const surface = surfaceRef.current;
+    if (!surface) return;
+    const surfaceWidth = Math.max(1, surface.getBoundingClientRect().width);
+    const nextWidthPx = Math.max(
+      55,
+      Math.min(
+        surfaceWidth * 0.55,
+        resizeStart.current.widthPx +
+          (event.clientX - resizeStart.current.clientX)
+      )
+    );
+    const nextPdfWidth = Math.max(
+      70,
+      Math.min(
+        260,
+        (nextWidthPx / surfaceWidth) * pageSize.width
+      )
+    );
+    setWidth(Math.round(nextPdfWidth));
+  };
+
+  const endResize = (event: React.PointerEvent<HTMLButtonElement>) => {
+    event.stopPropagation();
+    if (!resizing.current) return;
+    resizing.current = false;
+    if (signatureDataUrl) publish(signatureDataUrl, { width });
+  };
+
+  useEffect(() => {
+    if (!signatureDataUrl) return;
+    const frame = window.requestAnimationFrame(() => {
+      publish(signatureDataUrl, { xRatio, yRatio, width, pageNumber });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [signatureDataUrl, xRatio, yRatio, width, pageNumber, visualPageSize.width, visualPageSize.height]);
+
+  const sizeLabel =
+    width <= 110 ? 'صغير' : width <= 165 ? 'متوسط' : 'كبير';
+
+  return (
+    <div className="signature-editor direct-document-editor">
+      <div className="signature-editor-top">
+        <div className="signature-source-tabs">
+          <button
+            type="button"
+            className={source === 'draw' ? 'active' : ''}
+            onClick={() => {
+              setSource('draw');
+              if (signatureDataUrl)
+                publish(signatureDataUrl, { source: 'draw' });
+            }}
+          >
+            <PenLine size={16} /> رسم التوقيع
+          </button>
+          <label
+            className={
+              source === 'image' ? 'active upload-tab' : 'upload-tab'
+            }
+          >
+            <ImageIcon size={16} /> رفع صورة التوقيع
+            <input
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              onChange={event => uploadImage(event.target.files?.[0])}
+            />
+          </label>
+        </div>
+
+        <canvas
+          ref={drawingCanvasRef}
+          className={
+            source === 'draw'
+              ? 'signature-canvas'
+              : 'signature-canvas image-mode'
+          }
+          onPointerDown={startDraw}
+          onPointerMove={moveDraw}
+          onPointerUp={endDraw}
+          onPointerCancel={endDraw}
+        />
+
+        <div className="signature-toolbar">
+          <button type="button" className="text-link" onClick={clear}>
+            مسح التوقيع
+          </button>
+          <span>
+            {source === 'image' ? 'صورة توقيع' : 'توقيع مرسوم'}
+          </span>
+        </div>
+
+        <div className="signature-settings">
+          <label>
+            لون التوقيع
+            <div className="color-picker-row">
+              {colors.map(item => (
+                <button
+                  type="button"
+                  key={item.value}
+                  title={item.label}
+                  aria-label={item.label}
+                  className={
+                    color === item.value
+                      ? 'color-dot selected'
+                      : 'color-dot'
+                  }
+                  style={{ backgroundColor: item.value }}
+                  onClick={() => recolor(item.value)}
+                />
+              ))}
+              <input
+                className="custom-color"
+                type="color"
+                value={color}
+                title="لون مخصص"
+                onChange={event => recolor(event.target.value)}
+              />
+            </div>
+          </label>
+
+          <label>
+            الصفحة
+            <select
+              value={pageNumber}
+              onChange={event => {
+                const value = Number(event.target.value);
+                setPageNumber(value);
+                setXRatio(0.72);
+                setYRatio(0.82);
+                if (signatureDataUrl) {
+                  publish(signatureDataUrl, {
+                    pageNumber: value,
+                    xRatio: 0.72,
+                    yRatio: 0.82,
+                  });
+                }
+              }}
+            >
+              {Array.from(
+                { length: Math.max(1, pageCount) },
+                (_, index) => index + 1
+              ).map(page => (
+                <option key={page} value={page}>
+                  الصفحة {page}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label>
+            حجم التوقيع <strong>{sizeLabel}</strong>
+            <input
+              type="range"
+              min="80"
+              max="220"
+              step="5"
+              value={width}
+              onChange={event => setWidth(Number(event.target.value))}
+            />
+          </label>
+        </div>
+      </div>
+
+      <div className="direct-placement-heading">
+        <div>
+          <strong>حدد موضع التوقيع مباشرة على المستند</strong>
+          <span>
+            اسحب التوقيع فوق صفحة PDF واستخدم المقبض لتغيير حجمه.
+          </span>
+        </div>
+        <div className="placement-icons">
+          <Move size={17} />
+          <Maximize2 size={17} />
+        </div>
+      </div>
+
+      <div
+        ref={surfaceRef}
+        className="signature-page-surface direct-pdf-stage"
+        style={{
+          aspectRatio: `${pageSize.width} / ${pageSize.height}`,
+        }}
+      >
+        {pdfLoading && (
+          <div className="pdf-render-loading">جارٍ عرض الصفحة…</div>
+        )}
+        <canvas ref={pdfCanvasRef} className="pdf-page-canvas" />
+        <div className="page-number-chip">صفحة {pageNumber}</div>
+
+        {signatureDataUrl ? (
+          <div
+            ref={overlayRef}
+            className="signature-overlay-box"
+            style={{
+              width: `${widthPercent}%`,
+              left: `${xRatio * (100 - widthPercent)}%`,
+              top: `${yRatio * (100 - heightPercent)}%`,
+            }}
+            onPointerDown={startDrag}
+            onPointerMove={moveDrag}
+            onPointerUp={endDrag}
+            onPointerCancel={endDrag}
+          >
+            <img
+              src={signatureDataUrl}
+              alt="التوقيع فوق المستند"
+              draggable={false}
+            />
+            <button
+              type="button"
+              className="signature-resize-handle"
+              aria-label="تغيير حجم التوقيع"
+              title="اسحب لتغيير الحجم"
+              onPointerDown={startResize}
+              onPointerMove={moveResize}
+              onPointerUp={endResize}
+              onPointerCancel={endResize}
+            />
+          </div>
+        ) : (
+          <div className="placement-empty">
+            ارسم أو ارفع توقيعك، ثم سيظهر فوق المستند مباشرة.
+          </div>
+        )}
+      </div>
+
+      <div className="notice placement-notice">
+        ما تراه هنا هو صفحة PDF الفعلية. موضع وحجم التوقيع في هذه
+        الشاشة يُستخدمان عند إنشاء المعاينة النهائية وعند الاعتماد.
+      </div>
+
+      {notice && <div className="notice">{notice}</div>}
+    </div>
+  );
+}
 
 
 ================================================================================================
 FILE: src/MemberManagement.tsx
 ================================================================================================
-Read src/MemberManagement.tsx.
+import { api } from '@appdeploy/client';
+import * as XLSX from 'xlsx';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Download,
+  FileSpreadsheet,
+  Pencil,
+  Search,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+
+type Member = {
+  id: string;
+  email: string;
+  name: string;
+  status: 'invited' | 'active' | 'disabled';
+};
+
+type ImportRow = {
+  row: number;
+  name: string;
+  email: string;
+  state: 'valid' | 'duplicate' | 'invalid';
+  message: string;
+};
+
+type Props = {
+  members: Member[];
+  onChanged: () => Promise<void>;
+};
+
+const normalizeHeader = (value: unknown) =>
+  String(value ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_\-]+/g, '');
+
+const nameHeaders = new Set([
+  'الاسم',
+  'اسمالمعلم',
+  'اسمالمعلمة',
+  'الاسمالكامل',
+  'name',
+  'fullname',
+  'teachername',
+]);
+
+const emailHeaders = new Set([
+  'البريد',
+  'البريدالإلكتروني',
+  'البريدالالكتروني',
+  'الايميل',
+  'الإيميل',
+  'email',
+  'emailaddress',
+]);
+
+const validEmail = (value: string) =>
+  /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
+
+export function MemberManagement({ members, onChanged }: Props) {
+  const fileRef = useRef<HTMLInputElement>(null);
+  const [form, setForm] = useState({ name: '', email: '' });
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [query, setQuery] = useState('');
+  const [editing, setEditing] = useState<Member | null>(null);
+  const [editForm, setEditForm] = useState({ name: '', email: '' });
+  const [deleting, setDeleting] = useState<Member | null>(null);
+  const [importRows, setImportRows] = useState<ImportRow[]>([]);
+  const [importName, setImportName] = useState('');
+  const [showImport, setShowImport] = useState(false);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return members;
+    return members.filter(
+      member =>
+        member.name.toLowerCase().includes(q) ||
+        member.email.toLowerCase().includes(q)
+    );
+  }, [members, query]);
+
+  const validRows = importRows.filter(row => row.state === 'valid');
+  const duplicateRows = importRows.filter(
+    row => row.state === 'duplicate'
+  );
+  const invalidRows = importRows.filter(row => row.state === 'invalid');
+
+  const add = async () => {
+    setBusy(true);
+    setNotice('');
+    try {
+      const res = await api.post('/api/members', form);
+      setNotice(
+        res.data.alreadyExists
+          ? 'المعلم موجود مسبقًا.'
+          : 'تمت إضافة المعلم. سيُفعّل تلقائيًا عند تسجيل الدخول بنفس البريد.'
+      );
+      setForm({ name: '', email: '' });
+      await onChanged();
+    } catch (err: unknown) {
+      setNotice(
+        err instanceof Error ? err.message : 'تعذر إضافة المعلم'
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const downloadTemplate = () => {
+    const sheet = XLSX.utils.aoa_to_sheet([
+      ['الاسم', 'البريد الإلكتروني'],
+      ['مثال: محمد أحمد', 'teacher@example.com'],
+    ]);
+    sheet['!cols'] = [{ wch: 28 }, { wch: 36 }];
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, sheet, 'المعلمون');
+    XLSX.writeFile(workbook, 'قالب-استيراد-معلمي-حذام.xlsx');
+  };
+
+  const readExcel = async (file?: File) => {
+    if (!file) return;
+    setNotice('');
+    if (!/\.(xlsx|xls)$/i.test(file.name)) {
+      setNotice('يرجى اختيار ملف Excel بصيغة XLSX أو XLS.');
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      setNotice('حجم ملف Excel يجب ألا يتجاوز 5 MB.');
+      return;
+    }
+
+    try {
+      const buffer = await file.arrayBuffer();
+      const workbook = XLSX.read(buffer, { type: 'array' });
+      const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
+      if (!firstSheet) throw new Error('لا توجد ورقة بيانات في الملف');
+
+      const grid = XLSX.utils.sheet_to_json<unknown[]>(firstSheet, {
+        header: 1,
+        defval: '',
+        raw: false,
+      });
+
+      if (!grid.length) throw new Error('ملف Excel فارغ');
+
+      const headers = (grid[0] || []).map(normalizeHeader);
+      const nameIndex = headers.findIndex(header =>
+        nameHeaders.has(header)
+      );
+      const emailIndex = headers.findIndex(header =>
+        emailHeaders.has(header)
+      );
+
+      if (nameIndex < 0 || emailIndex < 0) {
+        throw new Error(
+          'يجب أن يحتوي الملف على عمود الاسم وعمود البريد الإلكتروني.'
+        );
+      }
+
+      const seen = new Set<string>();
+      const rows: ImportRow[] = [];
+
+      for (let index = 1; index < grid.length; index += 1) {
+        const row = grid[index] || [];
+        const name = String(row[nameIndex] ?? '').trim();
+        const email = String(row[emailIndex] ?? '')
+          .trim()
+          .toLowerCase();
+
+        if (!name && !email) continue;
+
+        if (!name || !validEmail(email)) {
+          rows.push({
+            row: index + 1,
+            name,
+            email,
+            state: 'invalid',
+            message: !name
+              ? 'الاسم مفقود'
+              : 'البريد الإلكتروني غير صحيح',
+          });
+          continue;
+        }
+
+        if (seen.has(email)) {
+          rows.push({
+            row: index + 1,
+            name,
+            email,
+            state: 'duplicate',
+            message: 'بريد مكرر داخل الملف',
+          });
+          continue;
+        }
+
+        seen.add(email);
+        rows.push({
+          row: index + 1,
+          name,
+          email,
+          state: 'valid',
+          message: members.some(
+            member => member.email.toLowerCase() === email
+          )
+            ? 'موجود وسيتم تحديث الاسم عند الحاجة'
+            : 'جاهز للإضافة',
+        });
+      }
+
+      setImportRows(rows);
+      setImportName(file.name);
+      setShowImport(true);
+    } catch (err: unknown) {
+      setImportRows([]);
+      setShowImport(false);
+      setNotice(
+        err instanceof Error ? err.message : 'تعذر قراءة ملف Excel'
+      );
+    } finally {
+      if (fileRef.current) fileRef.current.value = '';
+    }
+  };
+
+  const importExcel = async () => {
+    const rows = validRows.map(({ name, email }) => ({ name, email }));
+    if (!rows.length) {
+      setNotice('لا توجد صفوف صحيحة للاستيراد.');
+      return;
+    }
+
+    setBusy(true);
+    setNotice('');
+    try {
+      const res = await api.post('/api/members/import', { members: rows });
+      const result = res.data as {
+        added: number;
+        updated: number;
+        skipped: number;
+        errors: Array<{ email: string; message: string }>;
+      };
+      const errorPart = result.errors.length
+        ? `، وتعذر استيراد ${result.errors.length}`
+        : '';
+      setNotice(
+        `تمت العملية: ${result.added} إضافة، ${result.updated} تحديث، ${result.skipped} دون تغيير${errorPart}.`
+      );
+      setShowImport(false);
+      setImportRows([]);
+      setImportName('');
+      await onChanged();
+    } catch (err: unknown) {
+      setNotice(
+        err instanceof Error ? err.message : 'تعذر استيراد المعلمين'
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const startEdit = (member: Member) => {
+    setEditing(member);
+    setEditForm({ name: member.name, email: member.email });
+    setNotice('');
+  };
+
+  const saveEdit = async () => {
+    if (!editing) return;
+    setBusy(true);
+    setNotice('');
+    try {
+      await api.put(`/api/members/${editing.id}`, editForm);
+      setEditing(null);
+      setNotice('تم تحديث بيانات المعلم.');
+      await onChanged();
+    } catch (err: unknown) {
+      setNotice(
+        err instanceof Error ? err.message : 'تعذر تعديل بيانات المعلم'
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const confirmDelete = async () => {
+    if (!deleting) return;
+    setBusy(true);
+    setNotice('');
+    try {
+      await api.delete(`/api/members/${deleting.id}`);
+      setDeleting(null);
+      setNotice('تم حذف المعلم من حساب المدرسة.');
+      await onChanged();
+    } catch (err: unknown) {
+      setNotice(
+        err instanceof Error ? err.message : 'تعذر حذف المعلم'
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="member-management">
+      <div className="member-management-head">
+        <div>
+          <span className="eyebrow">إدارة المعلمين</span>
+          <h1>المعلمون وحساباتهم</h1>
+          <p>
+            أضف معلمًا يدويًا أو استورد قائمة كاملة من Excel، ثم عدّل
+            البيانات أو احذف الحسابات عند الحاجة.
+          </p>
+        </div>
+        <div className="member-head-actions">
+          <button
+            type="button"
+            className="btn btn-ghost"
+            onClick={downloadTemplate}
+          >
+            <Download size={17} />
+            تحميل قالب Excel
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => fileRef.current?.click()}
+          >
+            <Upload size={17} />
+            رفع ملف Excel
+          </button>
+          <input
+            ref={fileRef}
+            type="file"
+            accept=".xlsx,.xls"
+            hidden
+            onChange={event => readExcel(event.target.files?.[0])}
+          />
+        </div>
+      </div>
+
+      <div className="member-management-grid">
+        <section className="card member-add-card">
+          <span className="eyebrow">إضافة فردية</span>
+          <h2>إضافة معلم</h2>
+          <div className="form-stack">
+            <label>
+              اسم المعلم
+              <input
+                value={form.name}
+                onChange={event =>
+                  setForm({ ...form, name: event.target.value })
+                }
+              />
+            </label>
+            <label>
+              البريد الإلكتروني
+              <input
+                type="email"
+                dir="ltr"
+                value={form.email}
+                onChange={event =>
+                  setForm({ ...form, email: event.target.value })
+                }
+              />
+            </label>
+            <button
+              className="btn btn-primary"
+              disabled={busy || !form.name || !form.email}
+              onClick={add}
+            >
+              {busy ? 'جارٍ الحفظ…' : 'إضافة المعلم'}
+            </button>
+          </div>
+        </section>
+
+        <section className="card member-roster-card">
+          <div className="member-roster-head">
+            <div>
+              <span className="eyebrow">قائمة المدرسة</span>
+              <h2>المعلمون <b>{members.length}</b></h2>
+            </div>
+            <label className="member-search">
+              <Search size={16} />
+              <input
+                value={query}
+                onChange={event => setQuery(event.target.value)}
+                placeholder="بحث بالاسم أو البريد"
+              />
+            </label>
+          </div>
+
+          <div className="member-table-wrap">
+            <table className="member-admin-table">
+              <thead>
+                <tr>
+                  <th>المعلم</th>
+                  <th>البريد الإلكتروني</th>
+                  <th>الحالة</th>
+                  <th>الإجراءات</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filtered.map(member => (
+                  <tr key={member.id}>
+                    <td>
+                      <div className="member-name-cell">
+                        <div className="avatar small">
+                          {member.name.slice(0, 1)}
+                        </div>
+                        <strong>{member.name}</strong>
+                      </div>
+                    </td>
+                    <td dir="ltr">{member.email}</td>
+                    <td>
+                      <span
+                        className={
+                          member.status === 'active'
+                            ? 'member-state active'
+                            : member.status === 'disabled'
+                              ? 'member-state disabled'
+                              : 'member-state'
+                        }
+                      >
+                        {member.status === 'active'
+                          ? 'نشط'
+                          : member.status === 'disabled'
+                            ? 'معطل'
+                            : 'بانتظار الدخول'}
+                      </span>
+                    </td>
+                    <td>
+                      <div className="member-row-actions">
+                        <button
+                          className="icon-action"
+                          title="تعديل"
+                          onClick={() => startEdit(member)}
+                        >
+                          <Pencil size={15} />
+                        </button>
+                        <button
+                          className="icon-action danger"
+                          title="حذف"
+                          onClick={() => setDeleting(member)}
+                        >
+                          <Trash2 size={15} />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+
+            {!filtered.length && (
+              <div className="empty compact">
+                {query
+                  ? 'لا توجد نتائج مطابقة للبحث.'
+                  : 'لم تتم إضافة معلمين بعد.'}
+              </div>
+            )}
+          </div>
+        </section>
+      </div>
+
+      {notice && (
+        <div className="notice member-management-notice">{notice}</div>
+      )}
+
+      {showImport && (
+        <div className="modal-backdrop">
+          <section className="card modal member-import-modal">
+            <div className="member-import-head">
+              <div>
+                <span className="eyebrow">معاينة قبل الاستيراد</span>
+                <h2>{importName}</h2>
+              </div>
+              <button
+                className="icon-action"
+                onClick={() => setShowImport(false)}
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="import-stats">
+              <div className="valid">
+                <CheckCircle2 size={18} />
+                <span>جاهزة</span>
+                <strong>{validRows.length}</strong>
+              </div>
+              <div className="duplicate">
+                <FileSpreadsheet size={18} />
+                <span>مكررة</span>
+                <strong>{duplicateRows.length}</strong>
+              </div>
+              <div className="invalid">
+                <AlertTriangle size={18} />
+                <span>غير صالحة</span>
+                <strong>{invalidRows.length}</strong>
+              </div>
+            </div>
+
+            <div className="import-preview-wrap">
+              <table className="member-admin-table import-preview-table">
+                <thead>
+                  <tr>
+                    <th>الصف</th>
+                    <th>الاسم</th>
+                    <th>البريد الإلكتروني</th>
+                    <th>النتيجة</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {importRows.map(row => (
+                    <tr key={`${row.row}-${row.email}`}>
+                      <td>{row.row}</td>
+                      <td>{row.name || '—'}</td>
+                      <td dir="ltr">{row.email || '—'}</td>
+                      <td>
+                        <span className={`import-state ${row.state}`}>
+                          {row.message}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="member-import-footer">
+              <span>
+                سيتم استيراد الصفوف الصحيحة فقط. الصفوف المكررة داخل
+                الملف وغير الصالحة لن تُحفظ.
+              </span>
+              <button
+                className="btn btn-primary"
+                disabled={busy || !validRows.length}
+                onClick={importExcel}
+              >
+                {busy
+                  ? 'جارٍ الاستيراد…'
+                  : `استيراد ${validRows.length} معلم`}
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {editing && (
+        <div className="modal-backdrop">
+          <section className="card modal member-edit-modal">
+            <div className="member-import-head">
+              <div>
+                <span className="eyebrow">تعديل المعلم</span>
+                <h2>{editing.name}</h2>
+              </div>
+              <button
+                className="icon-action"
+                onClick={() => setEditing(null)}
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="form-stack">
+              <label>
+                الاسم
+                <input
+                  value={editForm.name}
+                  onChange={event =>
+                    setEditForm({
+                      ...editForm,
+                      name: event.target.value,
+                    })
+                  }
+                />
+              </label>
+              <label>
+                البريد الإلكتروني
+                <input
+                  type="email"
+                  dir="ltr"
+                  value={editForm.email}
+                  disabled={editing.status === 'active'}
+                  onChange={event =>
+                    setEditForm({
+                      ...editForm,
+                      email: event.target.value,
+                    })
+                  }
+                />
+                {editing.status === 'active' && (
+                  <small>
+                    لا يمكن تغيير بريد حساب نشط حتى لا ينفصل عن هوية
+                    تسجيل الدخول. يمكن تعديل الاسم أو حذف الحساب وإعادة
+                    إضافته بالبريد الصحيح.
+                  </small>
+                )}
+              </label>
+            </div>
+
+            <div className="member-modal-actions">
+              <button
+                className="btn btn-ghost"
+                onClick={() => setEditing(null)}
+              >
+                إلغاء
+              </button>
+              <button
+                className="btn btn-primary"
+                disabled={
+                  busy || !editForm.name || !validEmail(editForm.email)
+                }
+                onClick={saveEdit}
+              >
+                {busy ? 'جارٍ الحفظ…' : 'حفظ التعديلات'}
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {deleting && (
+        <div className="modal-backdrop">
+          <section className="card modal member-delete-modal">
+            <div className="delete-icon">
+              <Trash2 size={22} />
+            </div>
+            <h2>حذف المعلم؟</h2>
+            <p>
+              سيتم حذف <strong>{deleting.name}</strong> من حساب المدرسة
+              وإلغاء وصوله إلى مساحة المدرسة. لن يسمح الحذف إذا كان
+              مرتبطًا بمعاملة غير مكتملة.
+            </p>
+            <div className="member-modal-actions">
+              <button
+                className="btn btn-ghost"
+                onClick={() => setDeleting(null)}
+              >
+                إلغاء
+              </button>
+              <button
+                className="btn btn-danger"
+                disabled={busy}
+                onClick={confirmDelete}
+              >
+                {busy ? 'جارٍ الحذف…' : 'تأكيد الحذف'}
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+    </div>
+  );
+}
 
 
 ================================================================================================
 FILE: src/AcknowledgmentRoster.tsx
 ================================================================================================
-Read src/AcknowledgmentRoster.tsx.
+import { Download, FileSpreadsheet, FileText, Search } from 'lucide-react';
+import { jsPDF } from 'jspdf';
+import * as XLSX from 'xlsx';
+
+type AcknowledgmentSigner = {
+  email: string;
+  name: string;
+  action: 'sign' | 'approve' | 'acknowledge';
+  order: number;
+  status: 'pending' | 'completed';
+  actedAt?: string;
+};
+
+type Props = {
+  signers: AcknowledgmentSigner[];
+  code: string;
+  title: string;
+  category: string;
+  createdAt: string;
+  organizationName: string;
+  isOwner: boolean;
+};
+
+type Filter = 'all' | 'completed' | 'pending';
+
+const formatDateTime = (value?: string) => {
+  if (!value) return '—';
+  return new Intl.DateTimeFormat('ar-SA', {
+    dateStyle: 'medium',
+    timeStyle: 'short',
+  }).format(new Date(value));
+};
+
+const safeFileName = (value: string) =>
+  value.replace(/[\\/:*?"<>|]/g, '-').trim();
+
+const truncated = (
+  ctx: CanvasRenderingContext2D,
+  value: string,
+  maxWidth: number
+) => {
+  if (ctx.measureText(value).width <= maxWidth) return value;
+  let result = value;
+  while (result.length > 2 && ctx.measureText(`…${result}`).width > maxWidth) {
+    result = result.slice(0, -1);
+  }
+  return `${result}…`;
+};
+
+export function AcknowledgmentRoster({
+  signers,
+  code,
+  title,
+  category,
+  createdAt,
+  organizationName,
+  isOwner,
+}: Props) {
+  const [filter, setFilter] = useState<Filter>('all');
+  const [query, setQuery] = useState('');
+  const [exporting, setExporting] = useState<'pdf' | 'excel' | null>(null);
+
+  const acknowledgmentSigners = useMemo(
+    () =>
+      signers
+        .filter(signer => signer.action === 'acknowledge')
+        .sort((a, b) => a.order - b.order),
+    [signers]
+  );
+
+  const completed = acknowledgmentSigners.filter(
+    signer => signer.status === 'completed'
+  ).length;
+  const pending = acknowledgmentSigners.length - completed;
+  const percentage = acknowledgmentSigners.length
+    ? Math.round((completed / acknowledgmentSigners.length) * 100)
+    : 0;
+
+  const visible = useMemo(() => {
+    const normalized = query.trim().toLowerCase();
+    return acknowledgmentSigners.filter(signer => {
+      const matchesFilter =
+        filter === 'all' ||
+        (filter === 'completed' && signer.status === 'completed') ||
+        (filter === 'pending' && signer.status === 'pending');
+      const matchesQuery =
+        !normalized ||
+        signer.name.toLowerCase().includes(normalized) ||
+        signer.email.toLowerCase().includes(normalized);
+      return matchesFilter && matchesQuery;
+    });
+  }, [acknowledgmentSigners, filter, query]);
+
+  const exportExcel = async () => {
+    if (!acknowledgmentSigners.length) return;
+    setExporting('excel');
+    try {
+      const rows: Array<Array<string | number>> = [
+        ['حذام | سجل الإقرار بالاطلاع', '', '', '', '', ''],
+        ['الجهة', organizationName, '', 'رقم المعاملة', code, ''],
+        ['عنوان المستند', title, '', 'التصنيف', category, ''],
+        ['تاريخ إنشاء المعاملة', formatDateTime(createdAt), '', '', '', ''],
+        ['المطلوب منهم الإقرار', acknowledgmentSigners.length, 'أقروا', completed, 'لم يقروا', pending],
+        ['نسبة الإنجاز', `${percentage}%`, '', '', '', ''],
+        [],
+        ['م', 'الاسم', 'البريد الإلكتروني', 'الحالة', 'تاريخ ووقت الإقرار', 'الترتيب'],
+        ...acknowledgmentSigners.map((signer, index) => [
+          index + 1,
+          signer.name,
+          signer.email,
+          signer.status === 'completed' ? 'أقر بالاطلاع' : 'لم يقر بعد',
+          signer.status === 'completed' ? formatDateTime(signer.actedAt) : '—',
+          signer.order,
+        ]),
+      ];
+
+      const sheet = XLSX.utils.aoa_to_sheet(rows);
+      sheet['!cols'] = [
+        { wch: 7 },
+        { wch: 28 },
+        { wch: 34 },
+        { wch: 18 },
+        { wch: 25 },
+        { wch: 10 },
+      ];
+      sheet['!merges'] = [XLSX.utils.decode_range('A1:F1')];
+
+      const workbook = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(workbook, sheet, 'الإقرار بالاطلاع');
+      XLSX.writeFile(
+        workbook,
+        `${safeFileName(code)}-سجل-الإقرار-بالاطلاع.xlsx`
+      );
+    } finally {
+      setExporting(null);
+    }
+  };
+
+  const drawReportPage = async (
+    rows: AcknowledgmentSigner[],
+    pageNumber: number,
+    totalPages: number
+  ) => {
+    await document.fonts.ready;
+    const canvas = document.createElement('canvas');
+    canvas.width = 1240;
+    canvas.height = 1754;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('تعذر إنشاء ملف PDF');
+
+    const right = 1160;
+    const left = 80;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.direction = 'rtl';
+    ctx.textBaseline = 'middle';
+
+    ctx.fillStyle = '#153f37';
+    ctx.font = '800 42px Cairo, sans-serif';
+    ctx.textAlign = 'right';
+    ctx.fillText('حذام | سجل الإقرار بالاطلاع', right, 90);
+
+    ctx.fillStyle = '#62736d';
+    ctx.font = '600 22px Cairo, sans-serif';
+    ctx.fillText(
+      truncated(ctx, organizationName || '—', 650),
+      right,
+      137
+    );
+
+    ctx.textAlign = 'left';
+    ctx.fillText(code, left, 90);
+    ctx.fillText(`صفحة ${pageNumber} من ${totalPages}`, left, 137);
+
+    ctx.strokeStyle = '#dce6e1';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(left, 175);
+    ctx.lineTo(right, 175);
+    ctx.stroke();
+
+    const drawMeta = (
+      label: string,
+      value: string,
+      x: number,
+      y: number,
+      maxWidth: number
+    ) => {
+      ctx.textAlign = 'right';
+      ctx.fillStyle = '#71827d';
+      ctx.font = '600 18px Cairo, sans-serif';
+      ctx.fillText(label, x, y);
+      ctx.fillStyle = '#173d36';
+      ctx.font = '700 22px Cairo, sans-serif';
+      ctx.fillText(truncated(ctx, value, maxWidth), x, y + 34);
+    };
+
+    drawMeta('عنوان المستند', title, right, 220, 950);
+    drawMeta('التصنيف', category, right, 305, 260);
+    drawMeta('تاريخ الإنشاء', formatDateTime(createdAt), 760, 305, 330);
+
+    const metricY = 405;
+    const metricWidth = 330;
+    const metricGap = 28;
+    const metrics = [
+      ['المطلوب منهم الإقرار', String(acknowledgmentSigners.length)],
+      ['أقروا بالاطلاع', String(completed)],
+      ['لم يقروا بعد', String(pending)],
+    ];
+    metrics.forEach((metric, index) => {
+      const x = right - index * (metricWidth + metricGap) - metricWidth;
+      ctx.fillStyle = '#f4f8f6';
+      ctx.beginPath();
+      ctx.roundRect(x, metricY, metricWidth, 120, 18);
+      ctx.fill();
+      ctx.textAlign = 'right';
+      ctx.fillStyle = '#687b74';
+      ctx.font = '600 18px Cairo, sans-serif';
+      ctx.fillText(metric[0], x + metricWidth - 22, metricY + 36);
+      ctx.fillStyle = '#153f37';
+      ctx.font = '800 38px Cairo, sans-serif';
+      ctx.fillText(metric[1], x + metricWidth - 22, metricY + 82);
+    });
+
+    ctx.fillStyle = '#e8efec';
+    ctx.beginPath();
+    ctx.roundRect(left, 555, right - left, 18, 9);
+    ctx.fill();
+    ctx.fillStyle = '#25675a';
+    ctx.beginPath();
+    ctx.roundRect(
+      left,
+      555,
+      ((right - left) * percentage) / 100,
+      18,
+      9
+    );
+    ctx.fill();
+    ctx.textAlign = 'right';
+    ctx.font = '700 18px Cairo, sans-serif';
+    ctx.fillText(`نسبة الإنجاز ${percentage}%`, right, 602);
+
+    const tableTop = 660;
+    const rowHeight = 62;
+    const columns = [
+      { label: 'م', x: 1130, width: 70 },
+      { label: 'الاسم', x: 1035, width: 360 },
+      { label: 'الحالة', x: 645, width: 210 },
+      { label: 'تاريخ ووقت الإقرار', x: 405, width: 300 },
+      { label: 'الترتيب', x: 105, width: 90 },
+    ];
+
+    ctx.fillStyle = '#153f37';
+    ctx.beginPath();
+    ctx.roundRect(left, tableTop, right - left, 58, 12);
+    ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ctx.font = '700 18px Cairo, sans-serif';
+    columns.forEach(column => {
+      ctx.textAlign = column.label === 'م' || column.label === 'الترتيب' ? 'center' : 'right';
+      ctx.fillText(
+        column.label,
+        column.label === 'م' || column.label === 'الترتيب'
+          ? column.x
+          : column.x,
+        tableTop + 30
+      );
+    });
+
+    rows.forEach((signer, index) => {
+      const y = tableTop + 58 + index * rowHeight;
+      ctx.fillStyle = index % 2 === 0 ? '#fbfcfb' : '#f5f8f6';
+      ctx.fillRect(left, y, right - left, rowHeight);
+
+      ctx.fillStyle = '#1d3f38';
+      ctx.font = '600 17px Cairo, sans-serif';
+
+      ctx.textAlign = 'center';
+      ctx.fillText(String((pageNumber - 1) * 15 + index + 1), 1130, y + rowHeight / 2);
+
+      ctx.textAlign = 'right';
+      ctx.fillText(truncated(ctx, signer.name, 335), 1035, y + rowHeight / 2);
+
+      ctx.fillStyle =
+        signer.status === 'completed' ? '#267247' : '#7d601f';
+      ctx.fillText(
+        signer.status === 'completed' ? 'أقر بالاطلاع' : 'لم يقر بعد',
+        645,
+        y + rowHeight / 2
+      );
+
+      ctx.fillStyle = '#405a53';
+      ctx.font = '500 15px Cairo, sans-serif';
+      ctx.fillText(
+        signer.status === 'completed'
+          ? formatDateTime(signer.actedAt)
+          : '—',
+        405,
+        y + rowHeight / 2
+      );
+
+      ctx.textAlign = 'center';
+      ctx.fillText(String(signer.order), 105, y + rowHeight / 2);
+    });
+
+    if (!rows.length) {
+      ctx.fillStyle = '#71827d';
+      ctx.font = '600 22px Cairo, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('لا توجد أسماء في هذا الكشف.', 620, tableTop + 140);
+    }
+
+    ctx.fillStyle = '#8a9894';
+    ctx.font = '500 14px Cairo, sans-serif';
+    ctx.textAlign = 'right';
+    ctx.fillText(
+      `تم إنشاء الكشف من منصة حذام — ${formatDateTime(new Date().toISOString())}`,
+      right,
+      1690
+    );
+
+    return canvas;
+  };
+
+  const exportPdf = async () => {
+    if (!acknowledgmentSigners.length) return;
+    setExporting('pdf');
+    try {
+      const rowsPerPage = 15;
+      const pages = Math.max(
+        1,
+        Math.ceil(acknowledgmentSigners.length / rowsPerPage)
+      );
+      const pdf = new jsPDF({
+        orientation: 'portrait',
+        unit: 'mm',
+        format: 'a4',
+        compress: true,
+      });
+
+      for (let pageIndex = 0; pageIndex < pages; pageIndex += 1) {
+        if (pageIndex > 0) pdf.addPage();
+        const rows = acknowledgmentSigners.slice(
+          pageIndex * rowsPerPage,
+          pageIndex * rowsPerPage + rowsPerPage
+        );
+        const canvas = await drawReportPage(
+          rows,
+          pageIndex + 1,
+          pages
+        );
+        pdf.addImage(
+          canvas.toDataURL('image/png'),
+          'PNG',
+          0,
+          0,
+          210,
+          297,
+          undefined,
+          'FAST'
+        );
+      }
+
+      pdf.save(
+        `${safeFileName(code)}-سجل-الإقرار-بالاطلاع.pdf`
+      );
+    } finally {
+      setExporting(null);
+    }
+  };
+
+  if (!acknowledgmentSigners.length) {
+    return (
+      <section className="card acknowledgment-card">
+        <div className="ack-head">
+          <div>
+            <span className="eyebrow">الإقرار بالاطلاع</span>
+            <h3>سجل الإقرار بالاطلاع</h3>
+          </div>
+        </div>
+        <div className="empty compact">
+          لا يوجد في هذه المعاملة أشخاص مطلوب منهم الإقرار بالاطلاع.
+        </div>
+      </section>
+    );
+  }
+
+  return (
+    <section className="card acknowledgment-card">
+      <div className="ack-head">
+        <div>
+          <span className="eyebrow">الإقرار بالاطلاع</span>
+          <h3>سجل الإقرار بالاطلاع</h3>
+        </div>
+        {isOwner && (
+          <div className="ack-export-actions">
+            <button
+              className="ack-export-btn"
+              type="button"
+              disabled={Boolean(exporting)}
+              onClick={exportExcel}
+            >
+              <FileSpreadsheet size={16} />
+              {exporting === 'excel' ? 'جارٍ التصدير…' : 'Excel'}
+            </button>
+            <button
+              className="ack-export-btn"
+              type="button"
+              disabled={Boolean(exporting)}
+              onClick={exportPdf}
+            >
+              <FileText size={16} />
+              {exporting === 'pdf' ? 'جارٍ التصدير…' : 'PDF'}
+            </button>
+          </div>
+        )}
+      </div>
+
+      <div className="ack-metrics">
+        <div>
+          <span>المطلوب</span>
+          <strong>{acknowledgmentSigners.length}</strong>
+        </div>
+        <div>
+          <span>أقروا بالاطلاع</span>
+          <strong>{completed}</strong>
+        </div>
+        <div>
+          <span>لم يقروا بعد</span>
+          <strong>{pending}</strong>
+        </div>
+        <div>
+          <span>نسبة الإنجاز</span>
+          <strong>{percentage}%</strong>
+        </div>
+      </div>
+
+      <div className="ack-progress">
+        <i style={{ width: `${percentage}%` }} />
+      </div>
+
+      <div className="ack-tools">
+        <div className="ack-filters" role="group" aria-label="فلترة سجل الإقرار">
+          <button
+            type="button"
+            className={filter === 'all' ? 'active' : ''}
+            onClick={() => setFilter('all')}
+          >
+            الكل <b>{acknowledgmentSigners.length}</b>
+          </button>
+          <button
+            type="button"
+            className={filter === 'completed' ? 'active' : ''}
+            onClick={() => setFilter('completed')}
+          >
+            أقروا <b>{completed}</b>
+          </button>
+          <button
+            type="button"
+            className={filter === 'pending' ? 'active' : ''}
+            onClick={() => setFilter('pending')}
+          >
+            لم يقروا <b>{pending}</b>
+          </button>
+        </div>
+
+        <label className="ack-search">
+          <Search size={15} />
+          <input
+            value={query}
+            onChange={event => setQuery(event.target.value)}
+            placeholder="بحث بالاسم أو البريد"
+          />
+        </label>
+      </div>
+
+      <div className="ack-table-wrap">
+        <table className="ack-table">
+          <thead>
+            <tr>
+              <th>م</th>
+              <th>الاسم</th>
+              <th>البريد الإلكتروني</th>
+              <th>الحالة</th>
+              <th>تاريخ ووقت الإقرار</th>
+              <th>الترتيب</th>
+            </tr>
+          </thead>
+          <tbody>
+            {visible.map((signer, index) => (
+              <tr key={signer.email}>
+                <td>{index + 1}</td>
+                <td><strong>{signer.name}</strong></td>
+                <td dir="ltr">{signer.email}</td>
+                <td>
+                  <span
+                    className={
+                      signer.status === 'completed'
+                        ? 'ack-state completed'
+                        : 'ack-state pending'
+                    }
+                  >
+                    {signer.status === 'completed'
+                      ? 'أقر بالاطلاع'
+                      : 'لم يقر بعد'}
+                  </span>
+                </td>
+                <td>
+                  {signer.status === 'completed'
+                    ? formatDateTime(signer.actedAt)
+                    : '—'}
+                </td>
+                <td>{signer.order}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+
+        {!visible.length && (
+          <div className="ack-empty">
+            لا توجد نتائج مطابقة للبحث أو الفلتر الحالي.
+          </div>
+        )}
+      </div>
+
+      {isOwner && (
+        <div className="ack-export-note">
+          <Download size={15} />
+          كشف PDF وExcel يشمل جميع المطلوب منهم الإقرار، بما في ذلك من لم يقروا بعد.
+        </div>
+      )}
+    </section>
+  );
+}
 
 
 ================================================================================================
 FILE: src/PlatformAdminDashboard.tsx
 ================================================================================================
-Read src/PlatformAdminDashboard.tsx.
+import { api } from '@appdeploy/client';
+import {
+  Building2,
+  LayoutDashboard,
+  LogOut,
+  Search,
+  ShieldCheck,
+  UserRound,
+  Users,
+} from 'lucide-react';
+
+type Props = {
+  profile: { email: string; name: string };
+  onSignOut: () => Promise<void>;
+};
+
+type PlatformOrganization = {
+  id: string;
+  orgId: string;
+  type: 'school' | 'individual';
+  name: string;
+  ownerEmail: string;
+  createdAt: string;
+  lastSeenAt: string;
+};
+
+type Summary = {
+  organizations: PlatformOrganization[];
+  counts: { total: number; schools: number; individuals: number };
+};
+
+const formatDate = (value?: string) =>
+  value
+    ? new Intl.DateTimeFormat('ar-SA', {
+        dateStyle: 'medium',
+        timeStyle: 'short',
+      }).format(new Date(value))
+    : '—';
+
+function Brand() {
+  return (
+    <div className="brand">
+      <div className="brand-mark">ح</div>
+      <div>
+        <strong>حذام</strong>
+        <small>HADHAM</small>
+      </div>
+    </div>
+  );
+}
+
+export function PlatformAdminDashboard({ profile, onSignOut }: Props) {
+  const [summary, setSummary] = useState<Summary | null>(null);
+  const [query, setQuery] = useState('');
+  const [type, setType] =
+    useState<'all' | 'school' | 'individual'>('all');
+  const [notice, setNotice] = useState('');
+
+  useEffect(() => {
+    api
+      .get('/api/platform/summary')
+      .then(res => setSummary(res.data as Summary))
+      .catch((err: unknown) =>
+        setNotice(
+          err instanceof Error
+            ? err.message
+            : 'تعذر تحميل بيانات مدير المنصة'
+        )
+      );
+  }, []);
+
+  const organizations = useMemo(() => {
+    const normalized = query.trim().toLowerCase();
+    return (summary?.organizations || []).filter(item => {
+      const matchesType = type === 'all' || item.type === type;
+      const matchesQuery =
+        !normalized ||
+        item.name.toLowerCase().includes(normalized) ||
+        item.ownerEmail.toLowerCase().includes(normalized);
+      return matchesType && matchesQuery;
+    });
+  }, [summary, query, type]);
+
+  return (
+    <div className="platform-shell">
+      <aside className="platform-sidebar">
+        <Brand />
+        <div className="platform-role-card">
+          <ShieldCheck size={20} />
+          <div>
+            <strong>مدير المنصة</strong>
+            <span>{profile.name || profile.email}</span>
+          </div>
+        </div>
+        <nav>
+          <button className="platform-nav active">
+            <LayoutDashboard size={18} />
+            لوحة المنصة
+          </button>
+        </nav>
+        <button
+          className="platform-nav platform-signout"
+          onClick={onSignOut}
+        >
+          <LogOut size={18} />
+          تسجيل الخروج
+        </button>
+      </aside>
+
+      <main className="platform-main">
+        <header className="platform-head">
+          <div>
+            <span className="eyebrow">الإدارة المركزية · حذام</span>
+            <h1>لوحة مدير المنصة</h1>
+            <p>
+              إدارة المشتركين ومتابعة المنصة دون الدخول إلى مستندات
+              أو معاملات الجهات.
+            </p>
+          </div>
+          <div className="platform-admin-badge">
+            <ShieldCheck size={18} />
+            صلاحية مدير المنصة
+          </div>
+        </header>
+
+        <div className="platform-metrics">
+          <section>
+            <span>إجمالي المشتركين</span>
+            <strong>{summary?.counts.total ?? '—'}</strong>
+            <Users />
+          </section>
+          <section>
+            <span>المدارس</span>
+            <strong>{summary?.counts.schools ?? '—'}</strong>
+            <Building2 />
+          </section>
+          <section>
+            <span>الأفراد</span>
+            <strong>{summary?.counts.individuals ?? '—'}</strong>
+            <UserRound />
+          </section>
+        </div>
+
+        <section className="card platform-subscriber-card">
+          <div className="platform-section-head">
+            <div>
+              <span className="eyebrow">المشتركون</span>
+              <h2>الحسابات المسجلة</h2>
+            </div>
+            <div className="platform-filter-row">
+              <label className="platform-search">
+                <Search size={16} />
+                <input
+                  value={query}
+                  onChange={event => setQuery(event.target.value)}
+                  placeholder="بحث بالاسم أو البريد"
+                />
+              </label>
+              <select
+                value={type}
+                onChange={event =>
+                  setType(
+                    event.target.value as
+                      | 'all'
+                      | 'school'
+                      | 'individual'
+                  )
+                }
+              >
+                <option value="all">جميع الحسابات</option>
+                <option value="school">المدارس</option>
+                <option value="individual">الأفراد</option>
+              </select>
+            </div>
+          </div>
+
+          {notice && <div className="notice error">{notice}</div>}
+
+          <div className="platform-table-wrap">
+            <table className="platform-table">
+              <thead>
+                <tr>
+                  <th>الجهة / المشترك</th>
+                  <th>نوع الحساب</th>
+                  <th>بريد المالك</th>
+                  <th>تاريخ التسجيل</th>
+                  <th>آخر دخول معروف</th>
+                </tr>
+              </thead>
+              <tbody>
+                {organizations.map(item => (
+                  <tr key={item.orgId}>
+                    <td><strong>{item.name}</strong></td>
+                    <td>
+                      <span
+                        className={
+                          item.type === 'school'
+                            ? 'platform-type school'
+                            : 'platform-type individual'
+                        }
+                      >
+                        {item.type === 'school' ? 'مدرسة' : 'فردي'}
+                      </span>
+                    </td>
+                    <td dir="ltr">{item.ownerEmail}</td>
+                    <td>{formatDate(item.createdAt)}</td>
+                    <td>{formatDate(item.lastSeenAt)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+
+            {!organizations.length && (
+              <div className="platform-empty">
+                لا توجد حسابات مطابقة حاليًا. تظهر الجهات هنا بعد
+                دخولها إلى حذام.
+              </div>
+            )}
+          </div>
+        </section>
+
+        <div className="platform-isolation-note">
+          <ShieldCheck size={18} />
+          <div>
+            <strong>فصل الصلاحيات مفعل</strong>
+            <span>
+              مدير المنصة لا يستخدم لوحة المدرسة أو الفرد ولا يصل
+              إلى مستنداتهم من هذه الواجهة.
+            </span>
+          </div>
+        </div>
+      </main>
+    </div>
+  );
+}
